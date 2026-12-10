@@ -27,12 +27,45 @@ import type { WasmApp } from './instance'
 //
 // Every field is resolved by the page rather than defaulted again here, so the
 // two halves cannot disagree about what a default is across a version skew.
+// The two optional ones have no default to disagree about: absent means the
+// page gave none.
+//
+// `argv` and `env` are what the program is started with, and are applied to
+// the runtime the worker builds before the program's main runs:
+//
+//   argv  the program's arguments NOT counting its name — for a Go program
+//         os.Args is ['js', ...argv], 'js' being what wasm_exec puts in
+//         os.Args[0]. A program reads its first argument at argv[0].
+//   env   name → value, laid over the runtime's own environment (empty, in
+//         wasm_exec's browser copy); os.Getenv(name) is the value.
+//
+// Absent rather than empty when the page gave none, like ServeMessage's
+// optional fields, so a worker older than them sees the start it always saw.
+// What that skew costs is real and silent: such a worker ignores both and
+// starts the program with the runtime's defaults (os.Args ['js'], no
+// environment), and `ready` looks the same either way — the page has no way
+// to learn that what it asked for never arrived. A program whose behaviour
+// hangs on one of them (where a server keeps its database, say) should
+// therefore give "unset" a meaning it chose on purpose, not count on the
+// difference surfacing anywhere. Plain data on purpose, too: both survive
+// structured clone as they are, and neither is a capability.
+//
+// A worker that is not this package's but speaks this same page protocol —
+// another runtime's server, in another language, handed to open() as
+// `{ worker }` or started by a page of its own — reads the same two fields
+// off this message, with the same
+// meanings: `argv` as its program's arguments after the program name, `env`
+// as variables to set in its environment before its main starts. Absent means
+// leave its defaults alone; an empty array or object means the same thing,
+// spelled out.
 export interface StartMessage {
   drpc: 'start'
   app: WasmApp
   wasmExec: string
   entryPoint: string
   readyTimeoutMs: number
+  argv?: string[]
+  env?: Record<string, string>
 }
 
 // ServeMessage hands the instance one more port to serve as its own peer

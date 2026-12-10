@@ -85,12 +85,19 @@ export const DefaultReadyTimeoutMs = 10_000
 export const DefaultWasmExec = '/wasm_exec.js'
 
 // GoLike is the part of wasm_exec.js's Go class this file touches. It is
-// structural so a hand-built instance (one with args/env set, or a test
+// structural so a hand-built instance (one with argv/env set, or a test
 // double) fits without importing anything.
 export interface GoLike {
   // The imports the compiled module needs; wasm_exec fills them in and binds
   // them to this instance, so an importObject belongs to exactly one run.
   readonly importObject: WebAssembly.Imports
+  // The program's os.Args and environment. wasm_exec's constructor sets them
+  // to ['js'] and {}, and run() copies both into the module's memory as it
+  // starts it, so they mean something only until then. Optional because a
+  // hand-built instance is the caller's to fill in: nothing here writes to an
+  // instance it did not build (see refuseStartArgsWithGo).
+  argv?: string[]
+  env?: Record<string, string>
   // Settles when the Go program exits — the §4.5 signal the host owes the
   // transport, since an exited instance posts no goodbye. It resolves for a
   // clean exit AND for a Go panic; only a wasm trap rejects it.
@@ -109,9 +116,10 @@ export interface InstanceOptions {
   // The global the instance publishes its port-taking function as; must match
   // the name the Go side serves under. Default DefaultEntryPoint.
   entryPoint?: string
-  // A Go instance built by the caller — the way to pass argv or env, since
-  // nothing here sets either. Default `new globalThis.Go()`, loading
-  // wasm_exec.js first where this realm has none.
+  // A Go instance built by the caller. Default `new globalThis.Go()`, loading
+  // wasm_exec.js first where this realm has none. argv and env are set only
+  // on an instance built here, and open() refuses either together with this
+  // (refuseStartArgsWithGo) before it gets here.
   go?: GoLike
   // How long to wait for the publish; <= 0 waits forever. Default
   // DefaultReadyTimeoutMs.
@@ -119,6 +127,48 @@ export interface InstanceOptions {
   // Where to fetch wasm_exec.js from when this realm has no globalThis.Go.
   // Default DefaultWasmExec.
   wasmExec?: string | URL
+  // The program's arguments, NOT counting its name: os.Args is
+  // [wasm_exec's argv[0], ...argv], which with the toolchain's wasm_exec is
+  // ['js', ...argv]. Replacing the whole command line was rejected: a page
+  // has no program name to give, and flag.Parse reads os.Args[1:], so
+  // `argv: ['-db=opfs']` would have become the program's NAME and its one
+  // flag would have vanished without a word. Absent leaves wasm_exec's
+  // ['js'] as it is.
+  argv?: string[]
+  // Variables for the program's environment (os.Getenv), laid OVER what
+  // wasm_exec's Go starts with. That is nothing in the browser copy, so in
+  // practice this is the whole environment; over rather than instead of, so
+  // a runtime that does put something there (wasm_exec_node.js sets TMPDIR)
+  // keeps it unless a key here replaces it.
+  //
+  // Both are copied into the module's memory below its data segment, and
+  // wasm_exec refuses a run whose argv and env together take more than about
+  // 8 KB there ("total length of command line and environment variables
+  // exceeds limit"). A value that size is a file to fetch, not a variable.
+  env?: Record<string, string>
+}
+
+// refuseStartArgsWithGo is the one rule argv and env have: they are set on an
+// instance this package builds, so a caller's own instance cannot take them.
+// Refused rather than written onto it — that would overwrite whatever the
+// caller had set there, and silently, since nothing can tell "set by the
+// caller" from wasm_exec's own default — and rather than ignored, which would
+// start the program without what the page asked for. open() applies it
+// first, in both modes; the worker never holds a caller's instance at all.
+export function refuseStartArgsWithGo(opts: { go?: unknown; argv?: unknown; env?: unknown }): void {
+  if (opts.go === undefined || (opts.argv === undefined && opts.env === undefined)) return
+  const what = [opts.argv !== undefined ? 'opts.argv' : '', opts.env !== undefined ? 'opts.env' : ''].filter((s) => s !== '').join(' and ')
+  throw new Error(
+    `wasm: ${what} cannot be given with opts.go — argv and env are set on the Go instance open() builds, and the one you built carries its own: set go.argv / go.env on it instead, or drop opts.go`,
+  )
+}
+
+// withStartArgs sets argv and env on an instance this file built, before run()
+// copies them into the module (see InstanceOptions for what each means).
+function withStartArgs(go: GoLike, argv: readonly string[] | undefined, env: Readonly<Record<string, string>> | undefined): GoLike {
+  if (argv !== undefined) go.argv = [go.argv?.[0] ?? 'js', ...argv]
+  if (env !== undefined) go.env = { ...go.env, ...env }
+  return go
 }
 
 // The function the instance publishes: it takes one port and serves one peer
@@ -166,6 +216,12 @@ export interface Instance {
 // has not published after readyTimeoutMs.
 export async function startInstance(app: WasmApp, opts: InstanceOptions = {}): Promise<Instance> {
   const name = opts.entryPoint ?? DefaultEntryPoint
+  // Copied now, at the call, which is when a worker's start message copies
+  // them too (structured clone): a caller that goes on to mutate its own
+  // array while the module is still being fetched must not reach into a start
+  // already under way, in either mode.
+  const argv = opts.argv === undefined ? undefined : [...opts.argv]
+  const env = opts.env === undefined ? undefined : { ...opts.env }
 
   // Claimed before anything is fetched or run: the accessor has to be in
   // place before go.run for the publish to be catchable at all, and claiming
@@ -174,7 +230,7 @@ export async function startInstance(app: WasmApp, opts: InstanceOptions = {}): P
   const entry = claimEntryPoint(name)
   const readyTimeoutMs = opts.readyTimeoutMs ?? DefaultReadyTimeoutMs
   try {
-    const go = opts.go ?? (await newGo(String(opts.wasmExec ?? DefaultWasmExec)))
+    const go = opts.go ?? withStartArgs(await newGo(String(opts.wasmExec ?? DefaultWasmExec)), argv, env)
     const instance = await instantiate(app, go.importObject)
     const run = go.run(instance)
     const serve = await awaitPublish(entry.published, run, name, readyTimeoutMs)
@@ -459,8 +515,12 @@ async function awaitPublish(published: Promise<unknown>, run: Promise<void>, nam
       () => {
         throw new Error(`wasm: the instance exited before publishing globalThis.${name} — see the console for what it printed`)
       },
+      // The cause's text is spelled in as well as attached: from a worker this
+      // reaches the page as a message alone (./protocol), and what failed is
+      // the only useful part — wasm_exec refusing an argv and env too large
+      // for the module's memory, say, which throws before main has run.
       (e: unknown) => {
-        throw new Error(`wasm: the instance failed before publishing globalThis.${name}`, { cause: e })
+        throw new Error(`wasm: the instance failed before publishing globalThis.${name}${e instanceof Error && e.message !== '' ? `: ${e.message}` : ''}`, { cause: e })
       },
     ),
   ]

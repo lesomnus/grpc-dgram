@@ -37,7 +37,7 @@ import { Conn } from '../src/conn'
 import type { FrameHandler } from '../src/seam'
 import { Code, type StatusError } from '../src/status'
 import { fromService } from '../src/transport/protobuf-es'
-import { open, type WasmSock } from '../src/wasm'
+import { open, type OpenOptions, type WasmSock } from '../src/wasm'
 import { FlagCompressed, FlagOpen, FlagWindow, shapeOf, type Frame } from '../src/wire'
 import { EchoRequestSchema, EchoService } from '../src/testing/gen/echo/echo_pb.js'
 
@@ -76,6 +76,14 @@ declare global {
   // Set only when the second gateway's Serve was refused — a name already
   // taken. Its absence is what says the two entry points really are two.
   var drpcAdminErr: string | undefined
+  // os.Args and os.Getenv("DRPC_WASM_ENV") as main saw them, set before
+  // Serve, so it is the latest instance's at readiness.
+  var drpcStartedWith: StartedWith
+}
+
+interface StartedWith {
+  args: string[]
+  env: string
 }
 
 // loadGoRuntime evaluates wasm_exec.js, which defines globalThis.Go. It is
@@ -97,6 +105,7 @@ interface Instance {
   conn: Conn
   stop: () => void
   exit: () => void
+  startedWith: StartedWith
 }
 
 // startInstance is the page's own two lines (examples/browser-wasm/web), run
@@ -110,13 +119,13 @@ interface Instance {
 // that panics kills the instance exactly as os.Exit does, and with every
 // protocol timer off (§10.6) nothing else would ever fail the call that was in
 // flight.
-async function startInstance(mod: WebAssembly.Module): Promise<Instance> {
+async function startInstance(mod: WebAssembly.Module, opts: Pick<OpenOptions, 'argv' | 'env'> = {}): Promise<Instance> {
   // The source is the compiled Module the suite already holds — nothing to
   // fetch here, the fixture came off disk. `{ worker: false }` runs it in this
   // realm: node has no DOM Worker, and what is under test is the Go/TS
   // handshake, which is the same one either way.
-  const sock = await open(mod, { worker: false })
-  return { sock, conn: sock.dial(), stop: globalThis.drpcStop, exit: globalThis.drpcExit }
+  const sock = await open(mod, { ...opts, worker: false })
+  return { sock, conn: sock.dial(), stop: globalThis.drpcStop, exit: globalThis.drpcExit, startedWith: globalThis.drpcStartedWith }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +482,35 @@ describe.skipIf(!hasGo())('cross-language conformance (TS client ↔ Go wasm ser
     // not a goodbye: the peer's empty envelope trips the death latch with no
     // cause at all, and the first cause wins.
     expect(err.message).toMatch(/the wasm instance exited/)
+  })
+
+  // -------------------------------------------------------------------------
+  // what the program is started with (issue #47)
+  // -------------------------------------------------------------------------
+
+  it('open({ argv, env }): the Go program reads them as os.Args and os.Getenv', async () => {
+    // The real wasm_exec and a real main, which is the only place the meaning
+    // of argv is proven rather than asserted: os.Args[0] stays wasm_exec's
+    // 'js' and argv follows it, so flag.Parse would see exactly these.
+    const inst = await startInstance(mod, { argv: ['-db=opfs', 'two words'], env: { DRPC_WASM_ENV: 'opfs' } })
+    // Read and ended at once: this instance's second gateway would otherwise
+    // find drpcAdmin taken by the shared server's when its 50 ms are up, and
+    // report a refusal the case below checks there is none of.
+    inst.sock.close()
+    inst.exit()
+    expect(inst.startedWith).toEqual({ args: ['js', '-db=opfs', 'two words'], env: 'opfs' })
+    // And given neither, the program starts as it always did.
+    expect(server.startedWith).toEqual({ args: ['js'], env: '' })
+  })
+
+  it("an argv and env too large for wasm_exec are refused with wasm_exec's own reason", async () => {
+    // wasm_exec copies both below the module's data segment and throws from
+    // run() before main has run when they do not fit. Through a worker that
+    // throw reaches the page as a sentence alone, so the sentence has to carry
+    // it: "failed before publishing" by itself would not say what to change.
+    await expect(open(mod, { worker: false, env: { DRPC_WASM_ENV: 'x'.repeat(9_000) } })).rejects.toThrow(
+      /failed before publishing globalThis\.drpcServe: total length of command line and environment variables exceeds limit/,
+    )
   })
 
   // -------------------------------------------------------------------------

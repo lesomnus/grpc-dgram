@@ -75,6 +75,10 @@ let publishAs = 'drpcServe'
 // instance, because a Go belongs to the realm that built it.
 class EchoGo extends FakeGo {
   readonly counts: ReturnType<typeof registerEcho>
+  // argv and env as main found them: read at run(), which is where wasm_exec
+  // copies both into the program, so a value set any later is one the
+  // program never sees.
+  startedWith: { argv: string[]; env: Record<string, string> } | undefined
 
   constructor() {
     super()
@@ -83,11 +87,13 @@ class EchoGo extends FakeGo {
     const server = new Server(gw)
     this.counts = registerEcho(server)
     gateways.push(gw)
-    this.onRun = () =>
+    this.onRun = () => {
+      this.startedWith = { argv: [...this.argv], env: { ...this.env } }
       this.publish((port: MessagePort) => {
         gw.bind(port)
         void gw.servePeer(server, port)
       })
+    }
     instances.push(this)
   }
 }
@@ -206,6 +212,31 @@ describe('the shipped worker', () => {
     // Published under the name the page named, not the default: the two halves
     // ship separately, so every default is the page's to resolve.
     expect(await dial(scope).invoke(echo.once, { text: 'named' })).toEqual({ text: 'echo:named' })
+  })
+
+  it('starts the program with the argv and env the start carried', async () => {
+    // Issue #47: the only way a value reaches a program started in a worker.
+    // Set on the instance the worker builds and before run(), which is the
+    // one moment wasm_exec reads them; argv after the program name, so
+    // os.Args[0] stays wasm_exec's own.
+    vi.stubGlobal('Go', EchoGo)
+    const scope = new FakeScope()
+    serveIn(scope)
+    start(scope, { argv: ['-db=opfs', 'two words'], env: { DB: 'opfs', EMPTY: '' } })
+    await scope.waitFor('ready')
+    expect(instances[0]?.startedWith).toEqual({ argv: ['js', '-db=opfs', 'two words'], env: { DB: 'opfs', EMPTY: '' } })
+    expect(await dial(scope).invoke(echo.once, { text: 'configured' })).toEqual({ text: 'echo:configured' })
+  })
+
+  it("leaves the runtime's own argv and env alone when the start carries none", async () => {
+    // What a page older than the fields sends, and what open() sends when it
+    // was given neither: the program starts exactly as it always did.
+    vi.stubGlobal('Go', EchoGo)
+    const scope = new FakeScope()
+    serveIn(scope)
+    start(scope)
+    await scope.waitFor('ready')
+    expect(instances[0]?.startedWith).toEqual({ argv: ['js'], env: {} })
   })
 
   it('answers a second start rather than leave the page waiting on it', async () => {

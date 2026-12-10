@@ -306,6 +306,40 @@ describe('the two-line path', () => {
     expect(net.counts.once).toBe(1)
   })
 
+  it('starts the program it builds with the argv and env it was given', async () => {
+    // Issue #47, in this realm: the instance open() builds itself (no opts.go)
+    // gets both before run(), which is when wasm_exec copies them into the
+    // program. argv is what follows the program's name; env is laid over
+    // whatever the runtime started with, which this one makes non-empty to
+    // show that it is kept unless a key replaces it.
+    let seen: { argv: string[]; env: Record<string, string> } | undefined
+    class ConfiguredGo extends FakeGo {
+      constructor() {
+        super()
+        this.env = { TMPDIR: '/tmp', HOME: '/' }
+        serving(this)
+        const readiness = this.onRun
+        this.onRun = (g) => {
+          seen = { argv: [...g.argv], env: { ...g.env } }
+          readiness(g)
+        }
+      }
+    }
+    vi.stubGlobal('Go', ConfiguredGo)
+    const argv = ['-db=opfs']
+    const env = { DB: 'opfs', HOME: '/home/page' }
+    const opening = open(emptyModule, { worker: false, argv, env })
+    // Copied at the call, as a worker's start message is: what the caller does
+    // with its own objects while the module is still loading is not the
+    // program's business.
+    argv.push('-late')
+    env.DB = 'memory'
+    const sock = await opening
+    socks.push(sock)
+    expect(seen).toEqual({ argv: ['js', '-db=opfs'], env: { TMPDIR: '/tmp', HOME: '/home/page', DB: 'opfs' } })
+    expect(await sock.dial().invoke(echo.once, { text: 'configured' })).toEqual({ text: 'echo:configured' })
+  })
+
   it('serves under the entry point it was given', async () => {
     const go = new FakeGo()
     go.entryPoint = 'todoServe'
@@ -475,6 +509,27 @@ describe('a start that cannot succeed says why, and never hangs', () => {
     // into a worker. Ignoring it would run a second, empty runtime instead —
     // with the argv and env it was given silently gone.
     await expect(open(emptyModule, { go: new FakeGo() })).rejects.toThrow(/pass \{ worker: false \} with it/)
+  })
+
+  it('refuses argv or env given with a Go instance of the caller, saying why', async () => {
+    // The caller's instance already carries argv and env of its own: writing
+    // over them would be silent, and ignoring these would start the program
+    // without what the page asked for. Refused before anything is claimed or
+    // run — the afterEach finds no accessor left behind.
+    const go = new FakeGo()
+    serving(go)
+    await expect(open(emptyModule, { worker: false, go, env: { K: 'v' } })).rejects.toThrow(
+      /opts\.env cannot be given with opts\.go — argv and env are set on the Go instance open\(\) builds, and the one you built carries its own/,
+    )
+    await expect(open(emptyModule, { worker: false, go, argv: ['-x'] })).rejects.toThrow(/^wasm: opts\.argv cannot be given with opts\.go/)
+    await expect(open(emptyModule, { worker: false, go, argv: [], env: {} })).rejects.toThrow(/^wasm: opts\.argv and opts\.env cannot be given with opts\.go/)
+    expect(go.runs).toBe(0)
+    expect(go.argv).toEqual(['js']) // untouched
+    // With a worker, that conflict is what the caller hears about, not the
+    // worker: it is the half that dropping { worker: false } would not fix.
+    const w = new FakeWorker()
+    await expect(open(emptyModule, { worker: w, go, env: { K: 'v' } })).rejects.toThrow(/opts\.env cannot be given with opts\.go/)
+    expect(w.starts).toEqual([])
   })
 
   it('says so where there is no Worker to spawn', async () => {
@@ -848,6 +903,21 @@ describe('the worker path', () => {
     // halves ship separately, so a default the worker filled in would be the
     // one place they could silently disagree.
     expect(w.starts).toEqual([{ drpc: 'start', app: emptyModule, entryPoint: 'todoServe', readyTimeoutMs: 250, wasmExec: '/static/wasm_exec.js' }])
+  })
+
+  it('carries argv and env in the start, and omits them when not given', async () => {
+    // Issue #47: plain data, so they ride the start message to the realm that
+    // builds the Go instance. Strict, because an `undefined` on the wire is
+    // not omitted, and absent is what a worker older than the fields sees
+    // anyway (see ./protocol for what that skew costs).
+    const w = new FakeWorker()
+    await withWorker(w, { argv: ['-db=opfs'], env: { DB: 'opfs' } })
+    expect(w.starts).toStrictEqual([
+      { drpc: 'start', app: emptyModule, entryPoint: DefaultEntryPoint, readyTimeoutMs: 10_000, wasmExec: '/wasm_exec.js', argv: ['-db=opfs'], env: { DB: 'opfs' } },
+    ])
+    const bare = new FakeWorker()
+    await withWorker(bare)
+    expect(bare.starts).toStrictEqual([{ drpc: 'start', app: emptyModule, entryPoint: DefaultEntryPoint, readyTimeoutMs: 10_000, wasmExec: '/wasm_exec.js' }])
   })
 
   it('dials over a transferred port, never over the worker itself', async () => {
