@@ -70,8 +70,56 @@ the shipped module has no `error` event to fall back on either.
 | `wasmExec` | `'/wasm_exec.js'` | where to fetch the JS half of the Go runtime, in whichever realm runs the instance. Nothing is fetched where that realm already has `globalThis.Go` |
 | `entryPoint` | `'drpcServe'` | the global the instance publishes its port-taking function as; must match the Go side's (`jsport.WithEntryPoint`) |
 | `readyTimeoutMs` | `10_000` | how long to wait for that publish, measured from instantiation; `<= 0` waits forever. Also what a `dial({ entryPoint })` waits for its name, unless it brings its own ([below](#two-servers-in-one-instance)) |
-| `go` | `new Go()` in the running realm | a `Go` instance you built — the way to pass argv or env. It belongs to the realm that made it, so it goes with `{ worker: false }`; `open()` refuses it otherwise rather than ignore it |
+| `argv` | none | the program's arguments, **not** counting its name: `os.Args` is `['js', ...argv]`. [Below](#arguments-and-environment) |
+| `env` | none | variables for the program's environment (`os.Getenv`), laid over the runtime's own. [Below](#arguments-and-environment) |
+| `go` | `new Go()` in the running realm | a `Go` instance you built. It belongs to the realm that made it, so it goes with `{ worker: false }`; `open()` refuses it otherwise rather than ignore it, and refuses it beside `argv` or `env` in either mode |
 | `maxMessageSize`, `transfer` | see [`transport/port`](../transport/port#options) | passed to the transport under every `dial()` |
+
+## Arguments and environment
+
+```ts
+const sock = await open('/app.wasm', { argv: ['-db=opfs'], env: { DB: 'opfs' } })
+```
+
+```go
+flag.Parse()          // sees -db=opfs: os.Args is ["js", "-db=opfs"]
+os.Getenv("DB")       // "opfs"
+```
+
+Both are plain data, so they work the same in a worker and with
+`{ worker: false }`: they ride the start message to whichever realm builds the
+`Go` instance, and are set on it before `run`, which is the moment
+`wasm_exec.js` copies them into the program. A value a page decides at start —
+which database a server opens, say — no longer needs a module built for it.
+
+**`argv` is what follows the program's name.** `wasm_exec.js` starts every
+program with `os.Args = ['js']`, and `argv` is appended to that rather than
+replacing it. A page has no program name to give, and `flag.Parse` reads
+`os.Args[1:]`: a whole-command-line `argv: ['-db=opfs']` would have made the
+flag the program's *name*, and it would have vanished without a word. **`env`
+is laid over** the runtime's own environment — empty in the toolchain's
+`wasm_exec.js`, so in practice it is the whole environment — and keeps anything
+a runtime does put there unless a key replaces it.
+
+Three limits:
+
+- **Not with `go`.** A `Go` instance you built already carries `argv` and `env`
+  of its own; set them on it (`go.argv`, `go.env`) instead. Giving both is
+  refused with a message saying so, rather than overwriting yours or ignoring
+  these.
+- **About 8 KB, together.** `wasm_exec.js` copies both into the module's memory
+  below its data segment and refuses a start that does not fit ("total length
+  of command line and environment variables exceeds limit"); `open()` rejects
+  with that. A value that size is a file to fetch, not a variable.
+- **An older worker drops them in silence.** A worker module from before 0.1.1
+  — a stale `dist`, a cached worker — ignores both fields and starts the
+  program with `os.Args = ['js']` and no environment, and its `ready` looks
+  exactly like a configured one. Deploy the page and the worker together, and
+  give "unset" a meaning in the program that is safe on its own.
+
+A worker of your own that speaks [the page protocol](./protocol.ts) — another
+language's server, say — reads the same two fields off the start message, with
+the same meanings; `protocol.ts` spells them out.
 
 ## `WasmSock`
 

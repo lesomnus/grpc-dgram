@@ -236,6 +236,11 @@ export const emptyModule = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0
 // a trap — are both reachable.
 export class FakeGo {
   readonly importObject: WebAssembly.Imports = {}
+  // What wasm_exec's constructor starts every instance with. run() is where
+  // the real one copies them into the program, so a test reads them from
+  // onRun to see what the program would have seen.
+  argv: string[] = ['js']
+  env: Record<string, string> = {}
   entryPoint = 'drpcServe'
   runs = 0
   // wasm_exec's re-entry point, which every js.Func the instance registered

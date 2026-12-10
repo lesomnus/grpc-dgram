@@ -6,6 +6,21 @@ package version is a cut of that text at one date, and a minor bump while the
 major is 0 means the wire broke. Both ends of a channel must be deployed
 together.
 
+## 0.1.1 — 2026-12-10
+
+Not a wire change: a peer on 0.1.1 and one on 0.1.0 talk as before.
+
+- The wasm bridge: `open(app, { argv, env })` starts the Go program with
+  arguments and an environment, in a worker as well as with
+  `{ worker: false }` — until now a program started in a worker could be given
+  neither (#47). `argv` follows the program's name (`os.Args` is
+  `['js', ...argv]`), `env` is laid over the runtime's own, and either one
+  beside `go` is refused. They ride the page↔worker start message as two
+  optional fields, absent when not given; a worker module older than this
+  ignores them, so deploy the page and the worker together.
+- A Go instance that fails before publishing its entry point now says why in
+  the error's message, not only in its `cause`, which a worker cannot post.
+
 ## 0.1.0 — 2026-09-12
 
 **Wire, breaking against 0.0.1** — a peer on 0.0.1 cannot talk to one on

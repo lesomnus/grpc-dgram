@@ -51,7 +51,7 @@
 
 import { Conn, type ConnOptions } from '../conn'
 import { PortTransport, type PortOptions } from '../transport/port'
-import { DefaultEntryPoint, DefaultReadyTimeoutMs, DefaultWasmExec, startInstance, type GoLike, type Instance, type WasmApp } from './instance'
+import { DefaultEntryPoint, DefaultReadyTimeoutMs, DefaultWasmExec, refuseStartArgsWithGo, startInstance, type GoLike, type Instance, type WasmApp } from './instance'
 import { isWorkerMessage, type ServeMessage, type StartMessage } from './protocol'
 
 export { DefaultEntryPoint, DefaultReadyTimeoutMs, DefaultWasmExec, type GoLike, type WasmApp } from './instance'
@@ -99,10 +99,29 @@ export interface OpenOptions extends PortOptions {
   // what a dial to another entry point waits, unless it brings its own
   // (DialOptions.readyTimeoutMs).
   readyTimeoutMs?: number
-  // A Go instance built by the caller — the way to pass argv or env, since
-  // nothing here sets either. It belongs to the realm that made it, so it goes
-  // with `{ worker: false }`; open() refuses it otherwise rather than ignore
-  // it.
+  // The program's arguments, not counting its name: os.Args is
+  // ['js', ...argv], 'js' being what wasm_exec puts in os.Args[0], so
+  // flag.Parse sees exactly these. Absent leaves os.Args as ['js'].
+  //
+  //   open('/app.wasm', { argv: ['-db=opfs'] })
+  //
+  // Not the whole command line, because a page has no program name to give
+  // and a flag passed where the name goes would vanish without a word
+  // (InstanceOptions.argv has the rest).
+  argv?: string[]
+  // Variables for the program's environment, read with os.Getenv, laid over
+  // the runtime's own (empty, in the toolchain's wasm_exec).
+  //
+  //   open('/app.wasm', { env: { DB: 'opfs' } })
+  //
+  // Both are plain data, so they reach a worker in the start message
+  // (./protocol) and work in either mode. Together they must stay under about
+  // 8 KB, wasm_exec's own limit; open() rejects with its message otherwise.
+  env?: Record<string, string>
+  // A Go instance built by the caller. It belongs to the realm that made it,
+  // so it goes with `{ worker: false }`; open() refuses it otherwise rather
+  // than ignore it. Refused with argv or env too, in either mode: those are
+  // set on the instance open() builds, and one you built carries its own.
   go?: GoLike
 }
 
@@ -215,12 +234,18 @@ export interface WasmSock {
 // load fires `error` instead, which is why that is wired; a worker of your own
 // that does not run ./worker has neither, and open() waits on it forever.
 export async function open(app: WasmApp, opts: OpenOptions = {}): Promise<WasmSock> {
+  // First, and in both modes: a caller who gave all three is told about the
+  // conflict between them, not about the worker, which is the lesser half of
+  // what is wrong.
+  refuseStartArgsWithGo(opts)
   if (opts.worker === false) {
     const inst = await startInstance(app, opts)
     return new HereSock(inst, opts)
   }
   if (opts.go !== undefined) {
-    throw new Error('wasm: opts.go builds the Go instance in this realm, and it cannot be posted to a worker — pass { worker: false } with it, or drop it')
+    throw new Error(
+      'wasm: opts.go builds the Go instance in this realm, and it cannot be posted to a worker — pass { worker: false } with it, or drop it (opts.argv and opts.env reach a worker)',
+    )
   }
   const given = typeof opts.worker === 'object' && opts.worker !== null ? opts.worker : undefined
   const sock = new WorkerSock(given ?? spawn(opts.workerUrl), given === undefined, opts)
@@ -427,6 +452,11 @@ class WorkerSock extends Sock {
       wasmExec: String(opts.wasmExec ?? DefaultWasmExec),
       entryPoint: opts.entryPoint ?? DefaultEntryPoint,
       readyTimeoutMs: opts.readyTimeoutMs ?? DefaultReadyTimeoutMs,
+      // Posted only when given — an `undefined` on the wire is not omitted,
+      // and absent is what a worker older than the fields sees anyway (see
+      // ./protocol for what that skew costs).
+      ...(opts.argv === undefined ? {} : { argv: opts.argv }),
+      ...(opts.env === undefined ? {} : { env: opts.env }),
     }
     this.worker.postMessage(start)
     return this.readiness

@@ -30,7 +30,7 @@
 // page reaches dial() before the second Serve has run is a matter of Go's
 // scheduler, not of anything the page can arrange.
 //
-// The host drives it through exactly four globals:
+// The host drives it through exactly four globals,
 //
 //	drpcServe(port)  Gateway.Serve's own entry point: bind the port and serve
 //	                 it as one peer (§6.4). Publishing it is also the readiness
@@ -46,6 +46,17 @@
 //	drpcExit()       os.Exit: the instance dies saying nothing — no deferred
 //	                 code, no goodbye — so the TS side can prove the host's own
 //	                 half of §4.5, go.run()'s promise wired to transport.close
+//
+// and reports what it was started with in a fifth, which is data and not a
+// function:
+//
+//	drpcStartedWith  { args: os.Args, env: os.Getenv("DRPC_WASM_ENV") } as
+//	                 main saw them, set before Serve so it is there at
+//	                 readiness — the proof that open({ argv, env }) reaches the
+//	                 program itself, which no fake Go instance can give. A
+//	                 global rather than an RPC because the echo service is
+//	                 shared with the UDP fixture and the Go suites, and this is
+//	                 the wasm host's concern alone.
 package main
 
 import (
@@ -109,6 +120,12 @@ func serveAdmin(ctx context.Context) {
 }
 
 func main() {
+	args := make([]any, len(os.Args))
+	for i, a := range os.Args {
+		args[i] = a
+	}
+	js.Global().Set("drpcStartedWith", map[string]any{"args": args, "env": os.Getenv("DRPC_WASM_ENV")})
+
 	gw := jsport.NewGateway()
 	srv := drpc.NewServer(gw)
 	// Registration precedes the first received frame (PROTOCOL.md §13): here,

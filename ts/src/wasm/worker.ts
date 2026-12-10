@@ -109,6 +109,10 @@ export function serveIn(scope: WorkerScope): void {
         entryPoint: msg.entryPoint,
         readyTimeoutMs: msg.readyTimeoutMs,
         wasmExec: msg.wasmExec,
+        // Handed on as they came, absent included: what each means, and how a
+        // worker older than the fields treats them, is ./protocol's.
+        argv: msg.argv,
+        env: msg.env,
       })
       void instance.then(
         (inst) => {
