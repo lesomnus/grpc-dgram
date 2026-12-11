@@ -155,16 +155,27 @@ export function createDrpcTransport(conn: Conn): Transport {
       })()
       void pump.catch(() => {})
 
-      // Peek the first response frame so the header (if any) has latched before
-      // we build the response — Connect reads response.header before iterating
-      // (handleStreamResponse / client-streaming), and a no-header drpc stream
-      // would otherwise not surface a header until the call ends.
+      // Resolve once the response has begun, so the header is known when we
+      // build the response: Connect reads response.header when this resolves
+      // (that is when a call's onHeader runs) and never again. When the header
+      // frame came and nothing else yet, resolve at once without touching the
+      // messages — a watch that answers with a header and then waits for an
+      // event must reach onHeader now, not at the event (#49). Otherwise peek
+      // the first message or the end, as before: a stream with no header frame
+      // has no header to report until then, and s.header() would wait past
+      // every message for one. Racing s.header() against a recv() was
+      // rejected: the losing recv() still takes a message we must then carry,
+      // and on a live call it never settles.
       let first: MessageShape<O> | undefined
+      let peeked = false
       let firstIsEnd = false
       try {
-        const r = await s.recv()
-        if (r === undefined) firstIsEnd = true
-        else first = r
+        if ((await s.started()) !== 'header') {
+          peeked = true
+          const r = await s.recv()
+          if (r === undefined) firstIsEnd = true
+          else first = r
+        }
       } catch (err) {
         throw toConnectError(err, s.latchedHeader(), s.trailer())
       }
@@ -172,7 +183,7 @@ export function createDrpcTransport(conn: Conn): Transport {
       const trailer = new Headers()
       const message = (async function* () {
         if (!firstIsEnd) {
-          yield first as MessageShape<O>
+          if (peeked) yield first as MessageShape<O>
           for (;;) {
             let m: MessageShape<O> | undefined
             try {

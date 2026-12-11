@@ -1525,11 +1525,33 @@ export class ClientStream<Req, Res> {
 
   // latchedHeader returns the server header MD latched so far WITHOUT blocking
   // (unlike header(), which awaits the first header-bearing frame). The Connect
-  // adapter reads it after peeking the first response frame — by then any
-  // header on an early frame has latched, and a no-header stream reads
-  // undefined instead of blocking until the call ends.
+  // adapter reads it once started() has resolved — by then any header on an
+  // early frame has latched, and a no-header stream reads undefined instead
+  // of blocking until the call ends.
   latchedHeader(): Metadata | undefined {
     return this.rxHeader
+  }
+
+  // started resolves when the response has begun, consuming nothing:
+  // 'message' when a message is waiting for recv(); 'end' when the call has
+  // ended with none waiting (a unary or client-streaming response rides the
+  // terminal frame, so recv() may still return one); 'header' when the header
+  // has latched on a live call and nothing else has arrived yet. Whichever
+  // comes first — so it resolves no later than a recv() would.
+  //
+  // header() cannot stand in for it: on a stream whose server never sets a
+  // header it waits for the end, past every message. A recv() peek cannot
+  // either: it takes the first message and waits for one even when the
+  // header came long before (#49). The checks run in this order so that
+  // 'header' means only "a header and nothing else yet"; a caller that peeks
+  // on the other two sees exactly what a plain recv() would have shown it.
+  async started(): Promise<'header' | 'message' | 'end'> {
+    for (;;) {
+      if (this.rxq.size > 0) return 'message'
+      if (this.done.tripped) return 'end'
+      if (this.hdrLatch.tripped) return 'header'
+      await Promise.race([this.rxq.readable(), this.done.wait(), this.hdrLatch.wait()])
+    }
   }
 
   // cancel aborts the call locally and tells the server to stop

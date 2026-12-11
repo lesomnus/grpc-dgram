@@ -147,6 +147,112 @@ describe('server streaming', () => {
   })
 })
 
+describe('started(): the response has begun (#49)', () => {
+  // gate parks a handler until the test opens it; drain lets the pipe carry
+  // every frame already sent.
+  function gate() {
+    let open!: () => void
+    const wait = new Promise<void>((res) => (open = res))
+    return { wait, open }
+  }
+  async function drain(): Promise<void> {
+    for (let i = 0; i < 50; i++) await new Promise((res) => setTimeout(res, 0))
+  }
+  function watch(p: Promise<unknown>): { settled: boolean } {
+    const s = { settled: false }
+    p.then(
+      () => (s.settled = true),
+      () => (s.settled = true),
+    )
+    return s
+  }
+
+  it('is header when the header came and nothing else, and takes no message', async () => {
+    const net = makeNet({ reliable: true })
+    const g = gate()
+    net.server.register(echo.many, async (req, stream, ctx) => {
+      await ctx.sendHeader({ 'x-h': ['v'] })
+      await g.wait
+      await stream.send({ text: req.text })
+    })
+    const stream = net.conn.newStream(echo.many, {})
+    await stream.send({ text: 'a' })
+    expect(await stream.started()).toBe('header')
+    expect(stream.latchedHeader()).toEqual({ 'x-h': ['v'] })
+    g.open()
+    expect(await stream.recv()).toEqual({ text: 'a' })
+    expect(await stream.recv()).toBeUndefined()
+  })
+
+  it('waits past the creation ack of a stream with no header, to its first message', async () => {
+    const net = makeNet({ reliable: true })
+    const g = gate()
+    net.server.register(echo.many, async (req, stream) => {
+      await g.wait
+      await stream.send({ text: req.text })
+    })
+    const stream = net.conn.newStream(echo.many, {})
+    await stream.send({ text: 'a' })
+    const p = stream.started()
+    const s = watch(p)
+    await drain()
+    expect(s.settled).toBe(false)
+    g.open()
+    expect(await p).toBe('message')
+    expect(stream.latchedHeader()).toBeUndefined()
+    expect(await stream.recv()).toEqual({ text: 'a' }) // still there: started() consumed nothing
+  })
+
+  it('is message when a message waits, even with a header latched', async () => {
+    const net = makeNet({ reliable: true })
+    const g = gate()
+    net.server.register(echo.many, async (req, stream, ctx) => {
+      await ctx.sendHeader({ 'x-h': ['v'] })
+      await stream.send({ text: req.text })
+      await g.wait
+    })
+    const stream = net.conn.newStream(echo.many, {})
+    await stream.send({ text: 'a' })
+    await drain()
+    expect(await stream.started()).toBe('message')
+    expect(await stream.recv()).toEqual({ text: 'a' })
+    g.open()
+  })
+
+  it('is end at a terminal, which still carries what recv() reports', async () => {
+    const net = makeNet({ reliable: true })
+    net.server.register(echo.many, async (_req, _stream, ctx) => {
+      ctx.setHeader({ 'x-h': ['v'] })
+      throw statusError(Code.NOT_FOUND, 'gone')
+    })
+    const failed = net.conn.newStream(echo.many, {})
+    await failed.send({ text: 'a' })
+    expect(await failed.started()).toBe('end') // the header rode the terminal: end wins
+    expect(failed.latchedHeader()).toEqual({ 'x-h': ['v'] })
+    expect((await failed.recv().catch((e) => e)).code).toBe(Code.NOT_FOUND)
+
+    const counted = net.conn.newStream(echo.count, {})
+    await counted.send({ text: 'a' })
+    counted.closeSend()
+    expect(await counted.started()).toBe('end')
+    expect(await counted.recv()).toEqual({ text: '1' }) // the response rides the terminal
+  })
+
+  it('is end when the caller cancels while it waits', async () => {
+    const net = makeNet({ reliable: true })
+    const g = gate()
+    net.server.register(echo.many, () => g.wait)
+    const stream = net.conn.newStream(echo.many, {})
+    await stream.send({ text: 'a' })
+    const p = stream.started()
+    await drain()
+    stream.cancel()
+    expect(await p).toBe('end')
+    expect((await stream.recv().catch((e) => e)).code).toBe(Code.CANCELLED)
+    g.open()
+  })
+})
+
 describe('client streaming', () => {
   it('counts messages and returns the response on the terminal', async () => {
     const net = makeNet({ reliable: true })

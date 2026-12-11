@@ -47,6 +47,13 @@ a Connect client** end to end.
   (the gRPC status codes are numerically identical), carrying header + trailer
   metadata.
 - **Streaming** — Connect's `AsyncIterable` input is pumped into the stream's
-  `send()`; the output is exposed as an `AsyncIterable`. Response headers are
-  populated before Connect reads them (the transport peeks the first response
-  frame), and the trailer after the message stream is exhausted.
+  `send()`; the output is exposed as an `AsyncIterable`. A call's response
+  (and with it `onHeader`) is ready as soon as the response has begun: when
+  the server's header frame arrives, so a stream that sends its headers and
+  then waits — a watch saying it is listening — reports them before any
+  message. A stream whose server sends no header frame has no header until
+  its first message or its end, and is ready then, with the header that
+  message carried (or none). An error before any of these fails the call
+  itself, with header and trailer metadata; after the header it is thrown
+  from the message stream. The trailer is read after the message stream is
+  exhausted.

@@ -6,6 +6,21 @@ package version is a cut of that text at one date, and a minor bump while the
 major is 0 means the wire broke. Both ends of a channel must be deployed
 together.
 
+## 0.1.2 — 2026-12-11
+
+Not a wire change: a peer on 0.1.2 and one on 0.1.1 talk as before.
+
+- The Connect transport: a streaming call's response — and the call's
+  `onHeader` — is ready when the server's header frame arrives, not at the
+  first message (#49). A server stream that sends its headers and then waits
+  reports them at once. A stream with no header frame is ready at its first
+  message or its end, as before, and an error before the header still fails
+  the call with the header and trailer metadata; an error after it is thrown
+  from the message stream, after `onHeader` has run.
+- `ClientStream.started()` resolves when the response has begun — the header
+  latched, a message waiting, or the end, whichever first — and consumes
+  nothing; it says which (`'header' | 'message' | 'end'`).
+
 ## 0.1.1 — 2026-12-10
 
 Not a wire change: a peer on 0.1.1 and one on 0.1.0 talk as before.
