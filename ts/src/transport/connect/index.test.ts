@@ -158,6 +158,234 @@ describe('Connect client over drpc', () => {
   })
 })
 
+// gate is a promise a handler parks on until the test opens it.
+function gate() {
+  let open!: () => void
+  const wait = new Promise<void>((res) => (open = res))
+  return { wait, open }
+}
+
+// settled reports whether p has settled once the pipe has had time to carry
+// every frame already sent; a stream() still waiting stays false.
+async function settled(p: Promise<unknown>): Promise<boolean> {
+  let done = false
+  p.then(
+    () => (done = true),
+    () => (done = true),
+  )
+  for (let i = 0; i < 50; i++) await new Promise((res) => setTimeout(res, 0))
+  return done
+}
+
+// A reliable in-memory pipe whose server has only what register gives it.
+function bare(register: (server: Server) => void) {
+  let server!: Server
+  let conn!: Conn
+  conn = new Conn({ handle: async (f) => void (await server.handle(f, { peer: 'p' })) }, { reliable: true })
+  server = new Server({ handle: async (f) => void (await conn.handle(f, {})) }, { reliable: true })
+  register(server)
+  const transport = createDrpcTransport(conn)
+  return { transport, client: createClient(EchoService, transport) }
+}
+
+describe('response header timing (#49)', () => {
+  it('a server stream that sends its header and waits reaches onHeader before any message', async () => {
+    const g = gate()
+    const { client } = bare((server) =>
+      server.register(Echo.many, async (req, stream, ctx) => {
+        await ctx.sendHeader({ 'x-watch': ['ready'] })
+        await g.wait
+        for (let i = 0; i < req.repeat; i++) await stream.send(create(EchoResponseSchema, { message: `${req.message}#${i}` }))
+        ctx.setTrailer({ 'x-t': ['done'] })
+      }),
+    )
+    const events: string[] = []
+    let header: Headers | undefined
+    let trailer: Headers | undefined
+    const sawHeader = gate()
+    const opts = {
+      onHeader: (h: Headers) => {
+        header = h
+        events.push('header')
+        sawHeader.open()
+      },
+      onTrailer: (t: Headers) => (trailer = t),
+    }
+    const it = client.many({ message: 'w', repeat: 2 }, opts)[Symbol.asyncIterator]()
+    const first = it.next()
+    await sawHeader.wait // never opens where the header waits for a message: the test times out
+    expect(header?.get('x-watch')).toBe('ready')
+    expect(await settled(first)).toBe(false) // no message yet: the handler is parked
+    g.open()
+    const got: string[] = []
+    for (let r = await first; !r.done; r = await it.next()) {
+      events.push('message')
+      got.push(r.value.message)
+    }
+    expect(got).toEqual(['w#0', 'w#1'])
+    expect(events).toEqual(['header', 'message', 'message'])
+    expect(trailer?.get('x-t')).toBe('done')
+  })
+
+  it('stream() returns the iterable once the header is in, with the messages still to come', async () => {
+    const g = gate()
+    const { transport } = bare((server) =>
+      server.register(Echo.many, async (req, stream, ctx) => {
+        await ctx.sendHeader({ 'x-watch': ['ready'] })
+        await g.wait
+        await stream.send(create(EchoResponseSchema, { message: req.message }))
+      }),
+    )
+    const p = transport.stream(EchoService.method.many, undefined, undefined, undefined, iterate([{ message: 'm', repeat: 1 }]))
+    expect(await settled(p)).toBe(true)
+    const res = await p
+    expect(res.header.get('x-watch')).toBe('ready')
+    g.open()
+    const got: string[] = []
+    for await (const m of res.message) got.push(m.message)
+    expect(got).toEqual(['m'])
+  })
+
+  it('a stream with no header frame resolves at its first message, as before', async () => {
+    // Also the guard on the reliable-mode creation ack: an H whose header
+    // field is absent is not the header having arrived (§8).
+    const g = gate()
+    const { transport } = bare((server) =>
+      server.register(Echo.many, async (req, stream, ctx) => {
+        await g.wait
+        ctx.setHeader({ 'x-late': ['first-frame'] }) // rides the first data frame
+        await stream.send(create(EchoResponseSchema, { message: req.message }))
+      }),
+    )
+    const p = transport.stream(EchoService.method.many, undefined, undefined, undefined, iterate([{ message: 'm', repeat: 1 }]))
+    expect(await settled(p)).toBe(false)
+    g.open()
+    const res = await p
+    expect(res.header.get('x-late')).toBe('first-frame')
+    const got: string[] = []
+    for await (const m of res.message) got.push(m.message)
+    expect(got).toEqual(['m'])
+  })
+
+  it('a stream that never sets a header reports an empty one with its first message', async () => {
+    const { client } = bare((server) =>
+      server.register(Echo.many, async (req, stream) => {
+        await stream.send(create(EchoResponseSchema, { message: req.message }))
+      }),
+    )
+    let header: Headers | undefined
+    const got: string[] = []
+    for await (const m of client.many({ message: 'm', repeat: 1 }, { onHeader: (h) => (header = h) })) got.push(m.message)
+    expect(got).toEqual(['m'])
+    expect([...(header as Headers).keys()]).toEqual([])
+  })
+
+  it('an error before anything else rejects stream() with header and trailer metadata', async () => {
+    const { transport } = bare((server) =>
+      server.register(Echo.many, async (_req, _stream, ctx) => {
+        ctx.setHeader({ 'x-h': ['on-terminal'] })
+        ctx.setTrailer({ 'x-t': ['why'] })
+        throw statusError(Code.FAILED_PRECONDITION, 'not watching')
+      }),
+    )
+    const err = await transport.stream(EchoService.method.many, undefined, undefined, undefined, iterate([{ message: 'm', repeat: 1 }])).catch((e) => e)
+    expect(err).toBeInstanceOf(ConnectError)
+    expect(err.code).toBe(ConnectCode.FailedPrecondition)
+    expect(err.metadata.get('x-h')).toBe('on-terminal')
+    expect(err.metadata.get('x-t')).toBe('why')
+  })
+
+  it('a header and then an error: onHeader runs, then the iterable throws with the metadata', async () => {
+    const g = gate()
+    const { client } = bare((server) =>
+      server.register(Echo.many, async (_req, _stream, ctx) => {
+        await ctx.sendHeader({ 'x-watch': ['ready'] })
+        await g.wait
+        ctx.setTrailer({ 'x-t': ['why'] })
+        throw statusError(Code.ABORTED, 'watch lost')
+      }),
+    )
+    let header: Headers | undefined
+    const sawHeader = gate()
+    const opts = {
+      onHeader: (h: Headers) => {
+        header = h
+        sawHeader.open()
+      },
+    }
+    const it = client.many({ message: 'm', repeat: 1 }, opts)[Symbol.asyncIterator]()
+    const first = it.next().catch((e) => e)
+    await sawHeader.wait
+    expect(header?.get('x-watch')).toBe('ready')
+    g.open()
+    const err = await first
+    expect(err).toBeInstanceOf(ConnectError)
+    expect(err.code).toBe(ConnectCode.Aborted)
+    expect(err.metadata.get('x-watch')).toBe('ready')
+    expect(err.metadata.get('x-t')).toBe('why')
+  })
+
+  it('cancelling a call that waits for its response rejects stream()', async () => {
+    const g = gate()
+    const { transport } = bare((server) => server.register(Echo.many, () => g.wait))
+    const ac = new AbortController()
+    const p = transport.stream(EchoService.method.many, ac.signal, undefined, undefined, iterate([{ message: 'm', repeat: 1 }])).catch((e) => e)
+    expect(await settled(p)).toBe(false)
+    ac.abort()
+    const err = await p
+    expect(err).toBeInstanceOf(ConnectError)
+    expect(err.code).toBe(ConnectCode.Canceled)
+    g.open()
+  })
+
+  it('cancelling after the header ends the iteration', async () => {
+    const g = gate()
+    const { transport } = bare((server) =>
+      server.register(Echo.many, async (_req, _stream, ctx) => {
+        await ctx.sendHeader({ 'x-watch': ['ready'] })
+        await g.wait
+      }),
+    )
+    const ac = new AbortController()
+    const res = await transport.stream(EchoService.method.many, ac.signal, undefined, undefined, iterate([{ message: 'm', repeat: 1 }]))
+    expect(res.header.get('x-watch')).toBe('ready')
+    const next = res.message[Symbol.asyncIterator]().next().catch((e) => e)
+    ac.abort()
+    const err = await next
+    expect(err).toBeInstanceOf(ConnectError)
+    expect(err.code).toBe(ConnectCode.Canceled)
+    g.open()
+  })
+
+  it('client streaming reads a header set on the terminal before it returns', async () => {
+    const { client } = bare((server) =>
+      server.register(Echo.buff, async (stream, ctx) => {
+        const items = []
+        for await (const req of stream) items.push(create(EchoResponseSchema, { message: req.message }))
+        ctx.setHeader({ 'x-h': ['cs'] })
+        return create(EchoBatchResponseSchema, { items })
+      }),
+    )
+    let header: Headers | undefined
+    const res = await client.buff(iterate([{ message: 'a' }, { message: 'b' }]), { onHeader: (h) => (header = h) })
+    expect(res.items.map((i) => i.message)).toEqual(['a', 'b'])
+    expect(header?.get('x-h')).toBe('cs')
+  })
+
+  it('bidi reads the header before the first message', async () => {
+    const { client } = bare((server) =>
+      server.register(Echo.live, async (stream, ctx) => {
+        await ctx.sendHeader({ 'x-h': ['bidi'] })
+        for await (const req of stream) await stream.send(create(EchoResponseSchema, { message: `echo:${req.message}` }))
+      }),
+    )
+    const events: string[] = []
+    const opts = { onHeader: (h: Headers) => events.push(`header:${h.get('x-h')}`) }
+    for await (const m of client.live(iterate([{ message: 'x' }, { message: 'y' }]), opts)) events.push(m.message)
+    expect(events).toEqual(['header:bidi', 'echo:x', 'echo:y'])
+  })
+})
+
 describe('native interceptors under the Connect transport', () => {
   // The drpc transport sits at the centre of Connect's onion: a Conn's own
   // interceptor chain runs inside whatever Connect wraps around it, and what
