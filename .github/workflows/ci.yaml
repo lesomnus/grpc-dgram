@@ -49,11 +49,27 @@ jobs:
             (cd "$d" && go test -race -timeout 120s -count=1 ./...)
           done
 
+      # The js/wasm tests below run under node, and the runner's own node (24 on
+      # ubuntu-26.04) can hang for good inside process.exit, which is how the
+      # toolchain's exec wrapper ends every wasm test binary. In gdb, a hung
+      # process has its main thread in NodePlatform::Shutdown, joining the V8
+      # worker pool, and one worker in a Maglev background compile parked in
+      # CollectionBarrier::AwaitCollectionBackground, waiting for a GC that only
+      # the main thread could run. By then the tests have printed PASS and Go has
+      # called exit, so nothing of ours is holding the process. On the jsport
+      # test binary (go1.26.1), node 24.22.3 (the runner's) hung in 7 of 600
+      # runs and 24.24.0 in 7 of 400; node 26 hung in none of 2400. So the node
+      # is chosen here rather than inherited from the image.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+
       # transport/jsport and conformance/wasmserver are //go:build js && wasm,
       # so every command above skipped them without a word — that is what the
       # tag buys, and it is also how they would rot unnoticed. GOOS=js pulls
-      # them in; the test runs under the runner's node through the toolchain's
-      # own exec wrapper (no -race: the wasm port has no race detector).
+      # them in; the test runs under the node set up above through the
+      # toolchain's own exec wrapper (no -race: the wasm port has no race
+      # detector).
       - name: Test (js/wasm)
         run: |
           GOOS=js GOARCH=wasm go build ./...
