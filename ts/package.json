@@ -1,7 +1,7 @@
 {
   "name": "@lesomnus/grpc-dgram",
   "type": "module",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "gRPC over unreliable datagram channels \u2014 TypeScript port of gRPC-dgram (the dRPC wire protocol, docs/PROTOCOL.md)",
   "license": "Apache-2.0",
   "author": "lesomnus",
@@ -27,7 +27,9 @@
   "publishConfig": {
     "access": "public"
   },
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/wasm/worker.mjs"
+  ],
   "exports": {
     ".": "./dist/index.mjs",
     "./transport/webrtc": "./dist/transport/webrtc.mjs",
