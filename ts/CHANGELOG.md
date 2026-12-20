@@ -6,6 +6,21 @@ package version is a cut of that text at one date, and a minor bump while the
 major is 0 means the wire broke. Both ends of a channel must be deployed
 together.
 
+## 0.1.3 — 2026-12-20
+
+Not a wire change: a peer on 0.1.3 and one on 0.1.2 talk as before.
+
+- `package.json` no longer says the whole package is free of side effects:
+  `sideEffects` lists `./dist/wasm/worker.mjs`, the module an app's worker
+  imports bare (`import '@lesomnus/grpc-dgram/wasm/worker'`) for what it does
+  when evaluated (#52). With `"sideEffects": false`, a production build that
+  tree-shakes (`vite build`) dropped that import, the built worker never
+  answered `start`, and `open()` never settled; a dev server does not
+  tree-shake and hid it. Every other module is still declared free of side
+  effects, so an import of anything else that is not used is still dropped.
+  An app that marked the worker module as having side effects in its bundler
+  config to work around this can remove that.
+
 ## 0.1.2 — 2026-12-11
 
 Not a wire change: a peer on 0.1.2 and one on 0.1.1 talk as before.
