@@ -2,14 +2,15 @@
 // (createClient) drives all four RPC types over a drpc Conn talking to a drpc
 // Server, with header/trailer metadata and ConnectError mapping.
 
-import { create } from '@bufbuild/protobuf'
+import { create, createFileRegistry, type DescMessage, toJson } from '@bufbuild/protobuf'
+import { FieldDescriptorProto_Label, FieldDescriptorProto_Type, FileDescriptorProtoSchema, file_google_protobuf_duration } from '@bufbuild/protobuf/wkt'
 import { Code as ConnectCode, ConnectError, createClient } from '@connectrpc/connect'
 import { describe, expect, it } from 'vitest'
-import { Conn, type ConnOptions } from '../../conn'
+import { Conn, type ConnOptions, type DetailedStatusError } from '../../conn'
 import { createDrpcTransport } from './index'
 import { fromService } from '../protobuf-es'
 import { Server } from '../../server'
-import { Code, statusError } from '../../status'
+import { Code, StatusError, statusError } from '../../status'
 import { EchoBatchResponseSchema, EchoRequestSchema, EchoResponseSchema, EchoService } from '../../testing/gen/echo/echo_pb.js'
 
 const Echo = fromService(EchoService)
@@ -383,6 +384,116 @@ describe('response header timing (#49)', () => {
     const opts = { onHeader: (h: Headers) => events.push(`header:${h.get('x-h')}`) }
     for await (const m of client.live(iterate([{ message: 'x' }, { message: 'y' }]), opts)) events.push(m.message)
     expect(events).toEqual(['header:bidi', 'echo:x', 'echo:y'])
+  })
+})
+
+// The parts of google/rpc/error_details.proto the cases below read, with the
+// field numbers of the original. No dependency here ships the generated file,
+// and findDetails takes any message descriptor.
+const errorDetails = (() => {
+  const { MESSAGE, STRING } = FieldDescriptorProto_Type
+  const { OPTIONAL, REPEATED } = FieldDescriptorProto_Label
+  const str = (name: string, number: number) => ({ name, jsonName: name, number, type: STRING, label: OPTIONAL })
+  const file = create(FileDescriptorProtoSchema, {
+    name: 'google/rpc/error_details.proto',
+    package: 'google.rpc',
+    syntax: 'proto3',
+    dependency: ['google/protobuf/duration.proto'],
+    messageType: [
+      { name: 'ErrorInfo', field: [str('reason', 1), str('domain', 2)] },
+      { name: 'RetryInfo', field: [{ name: 'retry_delay', jsonName: 'retryDelay', number: 1, type: MESSAGE, label: OPTIONAL, typeName: '.google.protobuf.Duration' }] },
+      {
+        name: 'BadRequest',
+        field: [{ name: 'field_violations', jsonName: 'fieldViolations', number: 1, type: MESSAGE, label: REPEATED, typeName: '.google.rpc.BadRequest.FieldViolation' }],
+        nestedType: [{ name: 'FieldViolation', field: [str('field', 1), str('description', 2)] }],
+      },
+    ],
+  })
+  return createFileRegistry(file, (name) => (name === 'google/protobuf/duration.proto' ? file_google_protobuf_duration : undefined))
+})()
+
+function rpcSchema(name: string): DescMessage {
+  const desc = errorDetails.getMessage(`google.rpc.${name}`)
+  if (desc === undefined) throw new Error(`no google.rpc.${name}`)
+  return desc
+}
+
+describe('status details on the ConnectError (#54)', () => {
+  // Marshaled by hand, so the schemas above decode bytes they did not write.
+  const ascii = (s: string) => [...new TextEncoder().encode(s)]
+  const badRequest = new Uint8Array([0x0a, 0x0f, 0x0a, 0x04, ...ascii('name'), 0x12, 0x07, ...ascii('too big')])
+  const errorInfo = new Uint8Array([0x0a, 0x04, ...ascii('BUSY'), 0x12, 0x04, ...ascii('test')])
+  const retryInfo = new Uint8Array([0x0a, 0x02, 0x08, 0x03]) // retry_delay { seconds: 3 }
+
+  function refused() {
+    const err: DetailedStatusError = statusError(Code.INVALID_ARGUMENT, 'refused')
+    err.details = [
+      { typeUrl: 'type.googleapis.com/google.rpc.BadRequest', value: badRequest },
+      { typeUrl: 'type.googleapis.com/google.rpc.ErrorInfo', value: errorInfo },
+      { typeUrl: 'type.googleapis.com/google.rpc.RetryInfo', value: retryInfo },
+    ]
+    return err
+  }
+
+  function expectDetails(err: unknown) {
+    if (!(err instanceof ConnectError)) throw new Error(`not a ConnectError: ${String(err)}`)
+    expect(err.code).toBe(ConnectCode.InvalidArgument)
+    expect(err.rawMessage).toBe('refused')
+    const found = (name: string) => err.findDetails(rpcSchema(name)).map((m) => toJson(rpcSchema(name), m))
+    expect(found('BadRequest')).toEqual([{ fieldViolations: [{ field: 'name', description: 'too big' }] }])
+    expect(found('ErrorInfo')).toEqual([{ reason: 'BUSY', domain: 'test' }])
+    expect(found('RetryInfo')).toEqual([{ retryDelay: '3s' }])
+    // The incoming form connect-es gives an error it read from a response.
+    expect(err.details).toEqual([
+      { type: 'google.rpc.BadRequest', value: badRequest },
+      { type: 'google.rpc.ErrorInfo', value: errorInfo },
+      { type: 'google.rpc.RetryInfo', value: retryInfo },
+    ])
+    expect(err.cause).toBeInstanceOf(StatusError)
+  }
+
+  it('unary', async () => {
+    const { client } = bare((server) =>
+      server.register(Echo.once, () => {
+        throw refused()
+      }),
+    )
+    expectDetails(await client.once({ message: 'x' }).catch((e) => e))
+  })
+
+  it('a stream that fails before anything else', async () => {
+    const { transport } = bare((server) =>
+      server.register(Echo.many, async () => {
+        throw refused()
+      }),
+    )
+    const input = iterate([{ message: 'm', repeat: 1 }])
+    expectDetails(await transport.stream(EchoService.method.many, undefined, undefined, undefined, input).catch((e) => e))
+  })
+
+  it('a stream that ends with an error after a message', async () => {
+    const { client } = bare((server) =>
+      server.register(Echo.many, async (req, stream) => {
+        await stream.send(create(EchoResponseSchema, { message: req.message }))
+        throw refused()
+      }),
+    )
+    const got: string[] = []
+    let err: unknown
+    try {
+      for await (const m of client.many({ message: 'm', repeat: 1 })) got.push(m.message)
+    } catch (e) {
+      err = e
+    }
+    expect(got).toEqual(['m'])
+    expectDetails(err)
+  })
+
+  it('a status without details leaves none', async () => {
+    const { client } = connectClient()
+    const err = await client.once({ message: 'boom' }).catch((e) => e)
+    expect(err).toBeInstanceOf(ConnectError)
+    expect(err.details).toEqual([])
   })
 })
 

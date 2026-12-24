@@ -18,7 +18,7 @@
 
 import { create, type DescMessage, type DescMethodStreaming, type DescMethodUnary, type MessageInitShape, type MessageShape } from '@bufbuild/protobuf'
 import { Code as ConnectCode, ConnectError, type ContextValues, type StreamResponse, type Transport, type UnaryResponse } from '@connectrpc/connect'
-import type { ClientStream, Conn } from '../../conn'
+import { type ClientStream, type Conn, statusDetails } from '../../conn'
 import type { CallOptions } from '../../desc'
 import type { Metadata } from '../../metadata'
 import { fromMethod } from '../protobuf-es'
@@ -72,11 +72,16 @@ function metadataToHeaders(md: Metadata | undefined): Headers {
 // toConnectError maps a drpc failure to a ConnectError. The gRPC status codes
 // are numerically identical between the two Code enums, so the code carries
 // straight over; header + trailer metadata are attached to ConnectError.metadata.
+// The status details are set in connect-es' incoming form — type name and bytes,
+// as its own gRPC transport does — because the constructor takes only outgoing
+// ones; findDetails() decodes them.
 function toConnectError(err: unknown, header?: Metadata, trailer?: Metadata): ConnectError {
   const meta = metadataToHeaders(header)
   appendMetadata(meta, trailer)
   if (err instanceof StatusError) {
-    return new ConnectError(err.desc, err.code as unknown as ConnectCode, meta, undefined, err)
+    const ce = new ConnectError(err.desc, err.code as unknown as ConnectCode, meta, undefined, err)
+    ce.details = (statusDetails(err) ?? []).map((d) => ({ type: d.typeUrl.slice(d.typeUrl.lastIndexOf('/') + 1), value: d.value }))
+    return ce
   }
   const ce = ConnectError.from(err)
   // Preserve any metadata we gathered (meta already holds only valid entries).
