@@ -151,7 +151,7 @@ serializer. If you already use Connect-ES, `createDrpcTransport(conn)` keeps
 | Go | TypeScript |
 |---|---|
 | `context.Context` cancel/deadline | `CallOptions.signal` + `timeoutMs`; handler `ctx.signal` |
-| `*status.Status` | `StatusError { code, desc }`, details via `statusDetails(err)` |
+| `*status.Status` | `StatusError { code, desc }`, details via `statusDetails(err)`; under `createDrpcTransport`, a `ConnectError` and its `findDetails(Schema)` |
 | `metadata.MD` | `Metadata = Record<string, string[]>` |
 | `metadata.MD` with a `-bin` key | **base64** in the TS API, raw octets on the wire |
 | generated stubs / `RegisterService` | `conn.invoke(desc, req)` / `server.register(desc, handler)` |

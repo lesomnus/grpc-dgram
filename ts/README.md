@@ -126,6 +126,10 @@ await client.once({ message: 'hi' })                 // unary
 for await (const m of client.many({ message: 'x' })) // server streaming
 ```
 
+A failed call throws a `ConnectError` with the status's code, message and
+details, so `err.findDetails(BadRequestSchema)` works as it does over HTTP; the
+`StatusError` underneath is its `cause`.
+
 **Without codegen.** Describe methods explicitly with any byte serializer
 (the core is codec-agnostic — this is what the test suite uses):
 

@@ -27,7 +27,7 @@
 // were wrong about which of the two goes on the wire.
 
 import { create, fromBinary } from '@bufbuild/protobuf'
-import { createClient } from '@connectrpc/connect'
+import { ConnectError, createClient } from '@connectrpc/connect'
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createSocket, type Socket } from 'node:dgram'
 import { mkdtempSync } from 'node:fs'
@@ -547,6 +547,15 @@ describe.skipIf(!hasGo())('cross-language conformance (TS client ↔ Go server o
       const echoed: string[] = []
       for await (const res of client.live(reqs(['hi', 'yo']))) echoed.push(res.message)
       expect(echoed).toEqual(['ih', 'oy'])
+    })
+
+    it('status details reach findDetails', async () => {
+      const client = createClient(EchoService, createDrpcTransport(conn))
+      const err = await client.once({ message: 'conf/details' }).catch((e) => e)
+      expect(err).toBeInstanceOf(ConnectError)
+      expect(err.details[0]).toEqual({ type: 'google.rpc.ErrorInfo', value: ERROR_INFO })
+      const found = (err as ConnectError).findDetails(EchoRequestSchema)
+      expect(found.map((m) => m.message)).toEqual(['conf/details'])
     })
   })
 

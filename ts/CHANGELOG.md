@@ -6,6 +6,15 @@ package version is a cut of that text at one date, and a minor bump while the
 major is 0 means the wire broke. Both ends of a channel must be deployed
 together.
 
+## Unreleased
+
+Not a wire change.
+
+- The Connect transport: the `ConnectError` of a failed call carries the
+  status details the server sent, so `err.findDetails(BadRequestSchema)` finds
+  them as it does over HTTP (#54). Until now they were only at
+  `err.cause.details`, which still holds them.
+
 ## 0.1.3 — 2026-12-20
 
 Not a wire change: a peer on 0.1.3 and one on 0.1.2 talk as before.
