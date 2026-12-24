@@ -891,33 +891,59 @@ describe('one instance, many servers', () => {
   })
 })
 
+describe('one server, more than one door', () => {
+  it('names the door in the serve it posts to the worker, and omits it when not given', async () => {
+    const w = new FakeWorker()
+    const sock = await withWorker(w)
+    sock.dial()
+    sock.dial({ door: 'dev' })
+    expect(w.serves).toStrictEqual([{ drpc: 'serve' }, { drpc: 'serve', door: 'dev' }])
+  })
+
+  it('refuses a named door of a program that knows none, and only that connection', async () => {
+    // A program built against a jsport from before doors: its function takes
+    // one argument, and would serve this port as the default door.
+    const go = new FakeGo()
+    const { counts } = serving(go)
+    const sock = await here(go)
+
+    const err = (await sock
+      .dial({ door: 'dev' })
+      .invoke(echo.once, { text: 'x' })
+      .catch((e) => e)) as StatusError
+    expect(err.code).toBe(Code.UNAVAILABLE)
+    expect(err.message).toMatch(/no door "dev"/)
+    expect(counts.once).toBe(0)
+
+    expect(await sock.dial({ door: '' }).invoke(echo.once, { text: 'app' })).toEqual({ text: 'echo:app' })
+  })
+})
+
 // ---------------------------------------------------------------------------
 // the instance in a worker
 // ---------------------------------------------------------------------------
 
 describe('the worker path', () => {
-  it('starts the instance with every default already resolved', async () => {
+  it("carries the Go worker's own fields in the start when given", async () => {
     const w = new FakeWorker()
     await withWorker(w, { entryPoint: 'todoServe', readyTimeoutMs: 250, wasmExec: '/static/wasm_exec.js' })
-    // Resolved here rather than defaulted again on the far side: the two
-    // halves ship separately, so a default the worker filled in would be the
-    // one place they could silently disagree.
     expect(w.starts).toEqual([{ drpc: 'start', app: emptyModule, entryPoint: 'todoServe', readyTimeoutMs: 250, wasmExec: '/static/wasm_exec.js' }])
   })
 
-  it('carries argv and env in the start, and omits them when not given', async () => {
+  it('carries argv and env in the start, and omits what was not given', async () => {
     // Issue #47: plain data, so they ride the start message to the realm that
     // builds the Go instance. Strict, because an `undefined` on the wire is
     // not omitted, and absent is what a worker older than the fields sees
-    // anyway (see ./protocol for what that skew costs).
+    // anyway (see ./protocol for what that skew costs). The same goes for
+    // wasmExec and entryPoint, which only a Go worker reads.
     const w = new FakeWorker()
     await withWorker(w, { argv: ['-db=opfs'], env: { DB: 'opfs' } })
     expect(w.starts).toStrictEqual([
-      { drpc: 'start', app: emptyModule, entryPoint: DefaultEntryPoint, readyTimeoutMs: 10_000, wasmExec: '/wasm_exec.js', argv: ['-db=opfs'], env: { DB: 'opfs' } },
+      { drpc: 'start', app: emptyModule, readyTimeoutMs: 10_000, argv: ['-db=opfs'], env: { DB: 'opfs' } },
     ])
     const bare = new FakeWorker()
     await withWorker(bare)
-    expect(bare.starts).toStrictEqual([{ drpc: 'start', app: emptyModule, entryPoint: DefaultEntryPoint, readyTimeoutMs: 10_000, wasmExec: '/wasm_exec.js' }])
+    expect(bare.starts).toStrictEqual([{ drpc: 'start', app: emptyModule, readyTimeoutMs: 10_000 }])
   })
 
   it('dials over a transferred port, never over the worker itself', async () => {

@@ -1,10 +1,14 @@
 // What open() (./index) and the worker this package ships (./worker) say to
-// each other. It is internal — no application ever posts one of these — but it
-// is a protocol between two halves of one library that are loaded separately:
-// the page imports the entry, the browser fetches the worker module from a URL
-// (which a bundler may have rewritten, and which a stale dist may answer). So
-// it is written down once, here, with the reasoning, instead of twice as
-// literals in two files.
+// each other. The rules are docs/worker-protocol.md, because this is not only
+// between those two: a worker of another implementation, in another language,
+// answers the same messages, and a page may post a `serve` itself with a port
+// it got elsewhere. What is here is the types, with the reasoning, once —
+// the two halves are loaded separately (the page imports the entry, the
+// browser fetches the worker module from a URL a bundler may have rewritten,
+// and which a stale dist may answer), and neither spells a literal of its own.
+//
+// No message carries a version. A field one side does not know is ignored, so
+// a new field has to be safe to ignore, or the two sides deployed together.
 //
 // Page → worker: `start` first, then one `serve` per dial().
 // Worker → page: `ready`, or `error`, and `exited` at the end.
@@ -25,10 +29,13 @@ import type { WasmApp } from './instance'
 // second runtime and a second lifetime to report — which is what a second
 // worker is.
 //
-// Every field is resolved by the page rather than defaulted again here, so the
-// two halves cannot disagree about what a default is across a version skew.
-// The two optional ones have no default to disagree about: absent means the
-// page gave none.
+// `wasmExec` and `entryPoint` are the Go worker's: where its runtime is served,
+// and the global its program publishes. Absent means the page gave none, and
+// the worker uses its own default (DefaultWasmExec, DefaultEntryPoint); a
+// worker that runs no Go never reads them.
+//
+// `readyTimeoutMs` is always there, because it is the worker that has to keep
+// it: the page has no clock of its own on a start. <= 0 is no limit.
 //
 // `argv` and `env` are what the program is started with, and are applied to
 // the runtime the worker builds before the program's main runs:
@@ -61,9 +68,9 @@ import type { WasmApp } from './instance'
 export interface StartMessage {
   drpc: 'start'
   app: WasmApp
-  wasmExec: string
-  entryPoint: string
   readyTimeoutMs: number
+  wasmExec?: string
+  entryPoint?: string
   argv?: string[]
   env?: Record<string, string>
 }
@@ -75,6 +82,15 @@ export interface StartMessage {
 // (../transport/port) posts, which is what makes that seam and this worker a
 // working pair; a worker of your own can ignore the message entirely and read
 // the port off the event.
+//
+// `door` names which door of the server the port is for: the same program and
+// the same data behind another drpc.Server, registered for that name
+// (jsport's Gateway.Door). Absent or '' is the default door. A door the server
+// does not have is REFUSED — nothing is served on the port and the goodbye is
+// posted into it — and never waited for or swapped for the default one: the
+// doors differ in what they let through, so the wrong one is not an answer. It
+// is the one field here that is not Go's, and a worker of any implementation
+// owes it that.
 //
 // `entryPoint` names which of the instance's servers to reach, and is absent
 // for the usual one — the name the instance was STARTED on, which is also the
@@ -99,6 +115,7 @@ export interface StartMessage {
 // back to exactly that.
 export interface ServeMessage {
   drpc: 'serve'
+  door?: string
   entryPoint?: string
   readyTimeoutMs?: number
 }

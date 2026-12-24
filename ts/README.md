@@ -159,6 +159,9 @@ await conn.invoke(Once, { text: 'hi' })
 sock.close()               // fails every live call, then terminates the worker
 ```
 
+What the page and the worker say to each other, for a worker of your own or a
+server that is not Go, is [the worker protocol](../docs/worker-protocol.md).
+
 Client over an `RTCDataChannel`:
 
 ```ts

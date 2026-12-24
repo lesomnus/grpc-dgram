@@ -49,7 +49,10 @@ makes itself. One instance serves as many as it is given ports, each its own
 peer (§6.4), so a second `dial()` is the next one — and one instance may run
 more than one `drpc.Server`, each `Serve`d under a name of its own
 (`jsport.WithEntryPoint`) and reached by `sock.dial({ entryPoint })`, so a
-second registry costs a name rather than a second module. A `Worker` already running a server of its own
+second registry costs a name rather than a second module. A gateway may also
+have named doors, the same handlers behind other interceptors
+(`Gateway.Door`, `sock.dial({ door })`), and a worker that is not Go can answer
+the same page: [the worker protocol](./worker-protocol.md). A `Worker` already running a server of its own
 needs no `open` — there is nothing to bring into existence — so it is
 `dialWorker(worker)`; an iframe or a second TS endpoint, where you hold the
 port yourself, is the manual path below, unchanged.

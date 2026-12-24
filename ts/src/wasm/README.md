@@ -117,9 +117,9 @@ Three limits:
   exactly like a configured one. Deploy the page and the worker together, and
   give "unset" a meaning in the program that is safe on its own.
 
-A worker of your own that speaks [the page protocol](./protocol.ts) — another
-language's server, say — reads the same two fields off the start message, with
-the same meanings; `protocol.ts` spells them out.
+A worker of your own that speaks [the worker
+protocol](../../../docs/worker-protocol.md) — another language's server, say —
+reads the same two fields off the start message, with the same meanings.
 
 ## `WasmSock`
 
@@ -127,7 +127,7 @@ the same meanings; `protocol.ts` spells them out.
 interface WasmSock {
   readonly worker?: WasmWorker
   readonly exited: Promise<unknown>
-  dial(opts?: DialOptions): Conn   // ConnOptions & { entryPoint?: string; readyTimeoutMs?: number }
+  dial(opts?: DialOptions): Conn   // ConnOptions & { door?: string; entryPoint?: string; readyTimeoutMs?: number }
   close(): void
 }
 ```
@@ -160,7 +160,34 @@ deciding how many to open:
 So the reason to dial twice is *isolation of the connection*, not of the
 server: a part of the page you want to tear down on its own, or a `Worker` or
 iframe that should hold its own peer rather than share yours. A second
-*server* is the next section.
+*server* is the next two sections.
+
+## Doors: one server, let in differently
+
+A **door** is another `drpc.Server` on the same gateway, usually with the same
+handlers and different interceptors. It is named per connection:
+
+```go
+gw := jsport.NewGateway()
+app := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth, closed))
+dev := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth))
+// register the same services on both
+gw.Door("dev", dev)
+log.Fatal(gw.Serve(ctx, app))
+```
+
+```ts
+const conn = sock.dial()                 // app, the default door
+const dev = sock.dial({ door: 'dev' })
+```
+
+A door the server does not have is refused: calls on that connection fail with
+`Unavailable` at once, and the other connections go on. That is the difference
+from an entry point (next section), whose name is waited for because its gateway
+may still be starting; and a door is understood by a worker of any
+implementation, where an entry point is a Go program's global. With a worker
+module from before doors a named door reaches the default one, so deploy the
+page and the worker together.
 
 ## Two servers in one instance
 
@@ -290,11 +317,11 @@ boundary is bytes.
 The worker is a module worker loaded from a URL relative to this entry's own
 (`dist/wasm.mjs` beside `dist/wasm/worker.mjs`), which is right for a plain
 `<script type="module">` and for an import map: nothing to copy, and no entry
-of its own to map. `./protocol.ts` is what the two halves say to each other,
-and every message in it is a plain tagged object, never a `Uint8Array` — the
-drpc wire only ever crosses the *transferred ports*, so it can never be
-confused with a frame, and a worker of the application's own can share the
-channel.
+of its own to map. [The worker protocol](../../../docs/worker-protocol.md) is
+what the two halves say to each other, and every message in it is a plain
+tagged object, never a `Uint8Array` — the drpc wire only ever crosses the
+*transferred ports*, so it can never be confused with a frame, and a worker of
+the application's own can share the channel.
 
 Two ordering rules make it correct, and both are silent when broken:
 
@@ -321,10 +348,10 @@ const sock = await open('/app.wasm', { workerUrl })
 ```
 
 **Bring your own worker.** `open(app, { worker })` uses one you already have —
-it must run this module (`import '@lesomnus/grpc-dgram/wasm/worker'`, or
-`serveIn(self)`), since that half is what starts the instance and says the
-goodbye — and never terminates it, because it may be hosting something else of
-yours. One worker is one instance, so a second `open()` on the same worker is
+it must run this module (`import '@lesomnus/grpc-dgram/wasm/worker'`), or
+answer [the same messages](../../../docs/worker-protocol.md), since that half is
+what starts the instance and says the goodbye — and never terminates it, because
+it may be hosting something else of yours. One worker is one instance, so a second `open()` on the same worker is
 refused with a message saying so: a second *server* in one instance is a second
 entry point (above), not a second start. Sharing it is safe in both directions: every message either half posts
 carries a `drpc` tag and anything untagged is dropped in silence, and an

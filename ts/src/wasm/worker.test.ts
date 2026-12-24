@@ -202,16 +202,77 @@ describe('the shipped worker', () => {
     expect(scope.sent).toEqual([{ drpc: 'ready' }])
   })
 
-  it('starts the instance with what the page resolved, and nothing of its own', async () => {
+  it('starts the instance on the entry point the start names', async () => {
     vi.stubGlobal('Go', EchoGo)
     const scope = new FakeScope()
     serveIn(scope)
     publishAs = 'todoServe' // jsport.WithEntryPoint, on the Go side
     start(scope, { entryPoint: 'todoServe' })
     await scope.waitFor('ready')
-    // Published under the name the page named, not the default: the two halves
-    // ship separately, so every default is the page's to resolve.
     expect(await dial(scope).invoke(echo.once, { text: 'named' })).toEqual({ text: 'echo:named' })
+  })
+
+  it('has its own defaults for the fields only a Go worker reads', async () => {
+    // No globalThis.Go here, so the runtime is fetched from where the worker
+    // looks for it by default, and the program found under the default name.
+    const fetched: string[] = []
+    vi.stubGlobal('Go', undefined)
+    vi.stubGlobal('EchoGo', EchoGo)
+    vi.stubGlobal('fetch', async (url: string) => {
+      fetched.push(url)
+      return new Response('globalThis.Go = globalThis.EchoGo')
+    })
+    const scope = new FakeScope()
+    serveIn(scope)
+    scope.post({ drpc: 'start', app: emptyModule, readyTimeoutMs: 1_000 })
+    await scope.waitFor('ready')
+    expect(fetched).toEqual(['/wasm_exec.js'])
+    expect(await dial(scope).invoke(echo.once, { text: 'bare' })).toEqual({ text: 'echo:bare' })
+  })
+
+  it('hands the program the door a serve names, and one argument when it names none', async () => {
+    const calls: unknown[][] = []
+    class DoorGo extends FakeGo {
+      override onRun = (): void => {
+        const fn = (...args: unknown[]): void => {
+          calls.push(args.slice(1))
+          opened.push(args[0] as MessagePort)
+        }
+        this.publish(Object.assign(fn, { doors: true }))
+      }
+    }
+    vi.stubGlobal('Go', DoorGo)
+    const scope = new FakeScope()
+    serveIn(scope)
+    start(scope)
+    for (const door of [undefined, '', 'dev']) {
+      const ch = new MessageChannel()
+      opened.push(ch.port1)
+      scope.post({ drpc: 'serve', ...(door === undefined ? {} : { door }) }, [ch.port2])
+    }
+    await scope.waitFor('ready')
+    await tick()
+    expect(calls).toEqual([[], [], ['dev']])
+  })
+
+  it('says goodbye to a port for a door of a program that knows none', async () => {
+    // Built against a jsport from before doors: handed the port, it would serve
+    // it as the default door.
+    vi.stubGlobal('Go', EchoGo)
+    const scope = new FakeScope()
+    serveIn(scope)
+    start(scope)
+    const ch = new MessageChannel()
+    opened.push(ch.port1, ch.port2)
+    const conn = new Conn(new PortTransport(ch.port1))
+    conns.push(conn)
+    scope.post({ drpc: 'serve', door: 'dev' }, [ch.port2])
+
+    const err = (await conn.invoke(echo.once, { text: 'x' }).catch((e) => e)) as StatusError
+    expect(err.code).toBe(Code.UNAVAILABLE)
+    expect(instances[0]?.counts.once).toBe(0)
+    expect(await dial(scope).invoke(echo.once, { text: 'fine' })).toEqual({ text: 'echo:fine' })
+    expect(scope.sent).toEqual([{ drpc: 'ready' }])
   })
 
   it('starts the program with the argv and env the start carried', async () => {

@@ -57,6 +57,27 @@ woken by the assignment itself: no `drpcReady` callback, no second name, nothing
 to poll. Which is why nothing may be published before the server can serve:
 register every service first (`PROTOCOL.md` §13), then call `Serve`.
 
+### A second door
+
+`Door` registers another `drpc.Server` on the same gateway, for the connections
+that ask for it by name. It has its own interceptors, and shares whatever the
+handlers are given to share:
+
+```go
+gw := jsport.NewGateway()
+app := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth, closed))
+dev := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth))
+// register the same services on both
+gw.Door("dev", dev)          // before Serve
+log.Fatal(gw.Serve(ctx, app)) // the default door
+```
+
+The page dials it with `sock.dial({ door: 'dev' })`. A port for a door nobody
+registered is refused: nothing is served on it and it gets the goodbye, so its
+calls fail with `Unavailable`. The published function takes the name as its
+second argument, `drpcServe(port, 'dev')`, and has the property `doors: true`
+to say that it does.
+
 ### Two servers in one instance
 
 Nothing stops a second `Gateway` in the same program, under a name of its own —

@@ -14,6 +14,20 @@ Not a wire change.
   status details the server sent, so `err.findDetails(BadRequestSchema)` finds
   them as it does over HTTP (#54). Until now they were only at
   `err.cause.details`, which still holds them.
+- Doors: `sock.dial({ door: 'dev' })` opens a connection to a named door of the
+  server, another `drpc.Server` that a Go program registers with
+  `jsport.Gateway.Door`. A door the server does not have is refused, and the
+  calls on that connection fail with `Unavailable`. The name rides the `serve`
+  message as an optional field, and the type `ServeMessage` is exported for a
+  page that posts one itself. A worker module older than this ignores the field
+  and serves the default door, so deploy the page and the worker together. A Go
+  program built against an older `jsport` still works; its named doors are all
+  refused.
+- `open()` puts `wasmExec` and `entryPoint` in the `start` message only when
+  they are given; both mean something to a Go worker alone, and the shipped one
+  has the same defaults (`/wasm_exec.js`, `drpcServe`), as it had before.
+- The messages between the page and the worker are documented, for a worker
+  that is not this package's: `docs/worker-protocol.md`.
 
 ## 0.1.3 — 2026-12-20
 
