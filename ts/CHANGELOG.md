@@ -6,7 +6,7 @@ package version is a cut of that text at one date, and a minor bump while the
 major is 0 means the wire broke. Both ends of a channel must be deployed
 together.
 
-## Unreleased
+## 0.1.4 — 2026-12-25
 
 Not a wire change.
 
