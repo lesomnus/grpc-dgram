@@ -35,6 +35,8 @@ side you are on.
   the only way loss is visible at all.
 - **[TypeScript port](./typescript.md)** — the browser/Node implementation of
   the same wire, and how interoperability is proven.
+- **[The worker protocol](./worker-protocol.md)** — the messages between a page
+  and a worker with a server in it, and what such a worker must do.
 - **[PROTOCOL.md](./PROTOCOL.md)** — the wire format, the state machines, and
   the reasoning behind them. Cited as "§4.2" throughout the other pages.
 - **[TODO.md](./TODO.md)** — what is left, and what has to be decided first.

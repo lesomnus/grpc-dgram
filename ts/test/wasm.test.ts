@@ -37,7 +37,8 @@ import { Conn } from '../src/conn'
 import type { FrameHandler } from '../src/seam'
 import { Code, type StatusError } from '../src/status'
 import { fromService } from '../src/transport/protobuf-es'
-import { open, type OpenOptions, type WasmSock } from '../src/wasm'
+import { open, type OpenOptions, type WasmSock, type WasmWorker } from '../src/wasm'
+import { serveIn } from '../src/wasm/worker'
 import { FlagCompressed, FlagOpen, FlagWindow, shapeOf, type Frame } from '../src/wire'
 import { EchoRequestSchema, EchoService } from '../src/testing/gen/echo/echo_pb.js'
 
@@ -544,6 +545,75 @@ describe.skipIf(!hasGo())('cross-language conformance (TS client ↔ Go wasm ser
       admin.close()
     }
     expect(globalThis.drpcAdminErr).toBeUndefined() // no refused Serve went unreported
+  })
+
+  // -------------------------------------------------------------------------
+  // more than one door on one server
+  // -------------------------------------------------------------------------
+
+  // knock makes one call through a door of its own connection.
+  async function knock(sock: WasmSock, opts: Parameters<WasmSock['dial']>[0]): Promise<string> {
+    const c = sock.dial(opts)
+    try {
+      return (await c.invoke(Echo.once, create(EchoRequestSchema, { message: 'hello', circularShift: 2 }))).message
+    } finally {
+      c.close()
+    }
+  }
+
+  // doors is what a page sees of the fixture's, in either realm: the default
+  // door is the server given to Serve, "dev" the one registered beside it, and
+  // any other fails at once, on that connection only.
+  async function doors(sock: WasmSock): Promise<void> {
+    expect(await knock(sock, { door: 'dev' })).toBe('dev:llohe')
+    expect(await knock(sock, {})).toBe('llohe')
+    expect(await knock(sock, { door: '' })).toBe('llohe')
+    const at = performance.now()
+    // No deadline on the call: with every timer off, only the refusal ends it.
+    const err = (await knock(sock, { door: 'nobody' }).catch((e) => e)) as StatusError
+    expect(err.code).toBe(Code.UNAVAILABLE)
+    expect(performance.now() - at).toBeLessThan(1_000)
+    expect(await knock(sock, {})).toBe('llohe')
+  }
+
+  it('dial({ door }) reaches the server registered for it, and no other', async () => {
+    await doors(server.sock)
+    // A gateway that registered none has only the default one.
+    expect(await knock(server.sock, { entryPoint: 'drpcAdmin' })).toBe('admin:llohe')
+    const err = (await knock(server.sock, { entryPoint: 'drpcAdmin', door: 'dev' }).catch((e) => e)) as StatusError
+    expect(err.code).toBe(Code.UNAVAILABLE)
+  })
+
+  it('the doors are the same through the shipped worker', async () => {
+    // The worker's own code between the page and the Go program, over a pair
+    // of listener lists where a browser has a Worker. The start it is given
+    // has no wasmExec and no entryPoint.
+    const inWorker: ((ev: unknown) => void)[] = []
+    const inPage: ((ev: unknown) => void)[] = []
+    serveIn({
+      addEventListener: (type, fn) => void (type === 'message' && inWorker.push(fn)),
+      postMessage: (data) => inPage.forEach((fn) => fn({ data })),
+    })
+    const worker: WasmWorker = {
+      postMessage: (data, ports = []) => inWorker.forEach((fn) => fn({ data, ports })),
+      addEventListener: (type, fn) => void (type === 'message' && inPage.push(fn)),
+      removeEventListener: () => {},
+      terminate: () => {},
+    }
+    // The shared instance left its second entry point on globalThis, where
+    // this one's second gateway would find the name taken.
+    const admin = Object.getOwnPropertyDescriptor(globalThis, 'drpcAdmin')
+    Reflect.deleteProperty(globalThis, 'drpcAdmin')
+    const sock = await open(mod, { worker })
+    const exit = globalThis.drpcExit
+    try {
+      await doors(sock)
+    } finally {
+      sock.close()
+      exit()
+      Reflect.deleteProperty(globalThis, 'drpcAdmin')
+      if (admin !== undefined) Object.defineProperty(globalThis, 'drpcAdmin', admin)
+    }
   })
 
   // Last, because it ends the shared server: everything above needs it alive.

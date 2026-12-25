@@ -463,8 +463,10 @@ export interface WorkerDialOptions extends PortOptions {
   // The message posted alongside the port. The default is `{ drpc: 'serve' }`,
   // which is what the worker this package ships answers (src/wasm/protocol.ts)
   // — so dialWorker and that worker are a working pair with nothing
-  // configured. A worker of your own can ignore the message entirely: a
-  // transferred port always arrives as `ev.ports[0]`, whatever came with it.
+  // configured; `{ drpc: 'serve', door: 'dev' }` asks it for a named door
+  // (docs/worker-protocol.md). A worker of your own can ignore the message
+  // entirely: a transferred port always arrives as `ev.ports[0]`, whatever
+  // came with it.
   message?: unknown
 }
 

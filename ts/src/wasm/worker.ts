@@ -159,12 +159,13 @@ export function serveIn(scope: WorkerScope): void {
       (inst) => {
         // The instance died between the transfer and here, and serve()
         // refuses a corpse rather than hand it a port nobody would ever read;
-        // or the entry point it names never arrives. Both end this one port
+        // or the entry point it names never arrives; or the program behind it
+        // knows no doors and one was named. Each ends this one port
         // and nothing else — and neither throw nor rejection may escape, where
         // it would take a whole worker down over one connection.
         let served: Promise<void>
         try {
-          served = inst.serve(port, msg.entryPoint, msg.readyTimeoutMs)
+          served = inst.serve(port, msg.entryPoint, msg.readyTimeoutMs, msg.door)
         } catch {
           abandon(port)
           return

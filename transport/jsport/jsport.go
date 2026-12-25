@@ -252,11 +252,12 @@ type Gateway struct {
 
 	mu    sync.Mutex
 	peers map[peerKey]*gwPort
+	doors map[string]*drpc.Server
 }
 
 // NewGateway builds a Gateway; ports join it via Bind and ServePeer.
 func NewGateway(opts ...Option) *Gateway {
-	return &Gateway{o: buildOptions(opts), peers: map[peerKey]*gwPort{}}
+	return &Gateway{o: buildOptions(opts), peers: map[peerKey]*gwPort{}, doors: map[string]*drpc.Server{}}
 }
 
 // Reliable reports true: a port neither loses, duplicates, nor reorders. The
@@ -327,6 +328,56 @@ func (g *Gateway) ServePeer(ctx context.Context, srv *drpc.Server, port js.Value
 	return err
 }
 
+// Door registers srv for the ports the host hands over under name, beside the
+// default door, which is the server given to Serve. srv is another server on
+// this same gateway, so it has its own interceptors and shares whatever its
+// handlers are given to share:
+//
+//	gw := jsport.NewGateway()
+//	app := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth, closed))
+//	dev := drpc.NewServer(gw, drpc.ChainUnaryInterceptor(auth))
+//	pb.RegisterEchoServiceServer(app, impl)
+//	pb.RegisterEchoServiceServer(dev, impl)
+//	gw.Door("dev", dev)
+//	log.Fatal(gw.Serve(ctx, app))
+//
+// The page picks one per connection, with sock.dial({ door: "dev" }). A port
+// for a name nobody registered is refused: nothing is served on it, and it gets
+// the goodbye, so the calls opened on it fail with Unavailable instead of
+// hanging. Refused also means not waited for, so call Door before Serve. It
+// panics on an empty name, which is the default door's, and on one already
+// taken.
+func (g *Gateway) Door(name string, srv *drpc.Server) {
+	if name == "" {
+		panic("jsport: the unnamed door is the server given to Serve")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.doors[name]; ok {
+		panic(fmt.Sprintf("jsport: door %q is already registered", name))
+	}
+	g.doors[name] = srv
+}
+
+// serverAt resolves the door a host named, which is a value from JS and may be
+// anything: no argument at all is what a host that knows no doors passes, and
+// what is not a string names no door. Returns nil for a door that is not there.
+func (g *Gateway) serverAt(args []js.Value, app *drpc.Server) *drpc.Server {
+	if len(args) == 0 || args[0].IsUndefined() {
+		return app
+	}
+	if args[0].Type() != js.TypeString {
+		return nil
+	}
+	name := args[0].String()
+	if name == "" {
+		return app
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.doors[name]
+}
+
 // Serve publishes the JS entry point, then serves every port the host hands to
 // it until ctx is done. It is the whole server side of a wasm instance:
 //
@@ -344,7 +395,10 @@ func (g *Gateway) ServePeer(ctx context.Context, srv *drpc.Server, port js.Value
 // service is registered (PROTOCOL.md §13), and the host may open a call on the
 // very tick it hands the port over.
 //
-// The published value is one function taking one port. Each call binds the port
+// The published value is one function taking a port and, optionally, the name of
+// the door it is for (see Door); its property `doors` is true, which is how a
+// host tells it from the one-argument function of an earlier version, which
+// would serve any door as the default one. Each call binds the port
 // synchronously — before the callback returns, so a client that posts on that
 // same tick loses nothing — and serves it on its own goroutine, because
 // ServePeer blocks until the peer goes away and a js.FuncOf holds the JS event
@@ -386,10 +440,18 @@ func (g *Gateway) Serve(ctx context.Context, srv *drpc.Server) error {
 			return nil
 		}
 		port := args[0]
+		s := g.serverAt(args[1:], srv)
+		if s == nil {
+			// Closing says goodbye first, which is all that ever ends a call
+			// the peer has already opened on this port (§4.5, §10.6).
+			newPort(port, g.o).close()
+			return nil
+		}
 		g.Bind(port)
-		go func() { _ = g.ServePeer(ctx, srv, port) }()
+		go func() { _ = g.ServePeer(ctx, s, port) }()
 		return nil
 	})
+	fn.Set("doors", true)
 	js.Global().Set(name, fn)
 
 	<-ctx.Done()

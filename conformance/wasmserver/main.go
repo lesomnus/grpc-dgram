@@ -30,6 +30,10 @@
 // page reaches dial() before the second Serve has run is a matter of Go's
 // scheduler, not of anything the page can arrange.
 //
+// The first of them also has a second DOOR (jsport.Gateway.Door): another
+// drpc.Server on the same gateway, behind the same entry point, which the page
+// reaches with sock.dial({ door: 'dev' }).
+//
 // The host drives it through exactly four globals,
 //
 //	drpcServe(port)  Gateway.Serve's own entry point: bind the port and serve
@@ -84,19 +88,20 @@ const adminEntryPoint = "drpcAdmin"
 // accident, short enough to cost the suite nothing.
 const adminDelay = 50 * time.Millisecond
 
-// adminServer is internal/echo with Once marked, which is the whole of how the
-// host tells the two servers apart: same service, same wire, different
-// registry. Every other method falls through unchanged.
-type adminServer struct {
+// markedServer is internal/echo with Once marked, which is the whole of how the
+// host tells the servers apart: same service, same wire, different registry.
+// Every other method falls through unchanged.
+type markedServer struct {
 	*echo.EchoServer
+	mark string
 }
 
-func (s *adminServer) Once(ctx context.Context, req *echo.EchoRequest) (*echo.EchoResponse, error) {
+func (s *markedServer) Once(ctx context.Context, req *echo.EchoRequest) (*echo.EchoResponse, error) {
 	res, err := s.EchoServer.Once(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	res.SetMessage("admin:" + res.GetMessage())
+	res.SetMessage(s.mark + res.GetMessage())
 	return res, nil
 }
 
@@ -109,7 +114,7 @@ func serveAdmin(ctx context.Context) {
 	srv := drpc.NewServer(gw)
 	// A DIFFERENT implementation behind the same service, so the host can tell
 	// which of the two servers answered rather than take the wiring on faith.
-	echo.RegisterEchoServiceServer(srv, &adminServer{EchoServer: &echo.EchoServer{}})
+	echo.RegisterEchoServiceServer(srv, &markedServer{EchoServer: &echo.EchoServer{}, mark: "admin:"})
 
 	time.Sleep(adminDelay)
 	// A refusal must not be silent: it would reach the host only as a dial
@@ -131,6 +136,10 @@ func main() {
 	// Registration precedes the first received frame (PROTOCOL.md §13): here,
 	// before Serve can publish the entry point, let alone bind a port.
 	echo.RegisterEchoServiceServer(srv, &echo.EchoServer{})
+
+	dev := drpc.NewServer(gw)
+	echo.RegisterEchoServiceServer(dev, &markedServer{EchoServer: &echo.EchoServer{}, mark: "dev:"})
+	gw.Door("dev", dev)
 
 	// Neither of these js.Funcs is ever released, which is the one case where
 	// that is correct: they live exactly as long as the instance, and the only

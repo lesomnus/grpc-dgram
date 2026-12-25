@@ -745,6 +745,98 @@ func TestServe(t *testing.T) {
 	}
 }
 
+// One gateway, two doors: a port goes to the server registered for the name it
+// is handed over with, the unnamed door is the one given to Serve, and a door
+// nobody registered is refused. The interceptors are the proof that they are
+// two servers, and the refused call has no deadline: with every timer off, the
+// goodbye is all that can end it.
+func TestDoor(t *testing.T) {
+	const name = "drpcServeDoors"
+	published := entryPoint(t, name)
+
+	hits := make(chan string, 8)
+	server := func(gw *jsport.Gateway, door string) *drpc.Server {
+		srv := drpc.NewServer(gw, drpc.UnaryInterceptor(
+			func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+				hits <- door
+				return h(ctx, req)
+			}))
+		echo.RegisterEchoServiceServer(srv, &echo.EchoServer{})
+		t.Cleanup(srv.Stop)
+		return srv
+	}
+	gw := jsport.NewGateway(jsport.WithEntryPoint(name))
+	app, dev := server(gw, "app"), server(gw, "dev")
+	gw.Door("dev", dev)
+
+	for _, taken := range []string{"", "dev"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Door(%q) did not panic", taken)
+				}
+			}()
+			gw.Door(taken, dev)
+		}()
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- gw.Serve(ctx, app) }()
+	t.Cleanup(func() {
+		cancel()
+		<-served
+	})
+	entry := awaitEntryPoint(t, published)
+	if !entry.Get("doors").Truthy() {
+		t.Error("the entry point does not say that it takes a door")
+	}
+
+	call := func(door ...any) error {
+		ch := js.Global().Get("MessageChannel").New()
+		handOver(entry, append([]any{ch.Get("port2")}, door...)...)
+		conn := drpc.NewConn(jsport.New(ch.Get("port1")))
+		defer conn.Close(nil)
+		done := make(chan error, 1)
+		go func() {
+			_, err := echo.NewEchoServiceClient(conn).Once(t.Context(), echo.EchoRequest_builder{Message: "abc"}.Build())
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatalf("a call through door %v hung", door)
+			return nil
+		}
+	}
+
+	for _, tc := range []struct {
+		door []any
+		want string
+	}{
+		{nil, "app"},
+		{[]any{js.Undefined()}, "app"},
+		{[]any{""}, "app"},
+		{[]any{"dev"}, "dev"},
+	} {
+		if err := call(tc.door...); err != nil {
+			t.Fatalf("door %v: %v", tc.door, err)
+		}
+		if got := <-hits; got != tc.want {
+			t.Errorf("door %v reached %q, want %q", tc.door, got, tc.want)
+		}
+	}
+	for _, door := range []any{"nobody", "app", 7, nil} {
+		if got := status.Code(call(door)); got != codes.Unavailable {
+			t.Errorf("door %v: got %v, want Unavailable", door, got)
+		}
+	}
+	if len(hits) != 0 {
+		t.Errorf("a refused door reached %q", <-hits)
+	}
+}
+
 // Serving stops with ctx, and what that owes is everything a wasm instance
 // about to leave owes: the entry point comes off globalThis, so a host cannot
 // hand a port to a server that is gone, and every served peer gets the goodbye

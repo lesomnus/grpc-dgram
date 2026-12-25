@@ -48,13 +48,23 @@
 // readyTimeoutMs, the start's by default) instead of failing — which is what
 // keeps the order the Go program happens to publish in from deciding whether
 // the page works.
+//
+// A DOOR is a smaller thing than a second server under a second name: another
+// drpc.Server on the same gateway, over the same data, with its own
+// interceptors (jsport's Gateway.Door), reached with sock.dial({ door }). It
+// is part of what every worker answering this page understands, not only a Go
+// one (docs/worker-protocol.md), and one the server does not have is refused
+// at once rather than waited for.
 
 import { Conn, type ConnOptions } from '../conn'
 import { PortTransport, type PortOptions } from '../transport/port'
-import { DefaultEntryPoint, DefaultReadyTimeoutMs, DefaultWasmExec, refuseStartArgsWithGo, startInstance, type GoLike, type Instance, type WasmApp } from './instance'
+import { DefaultReadyTimeoutMs, refuseStartArgsWithGo, startInstance, type GoLike, type Instance, type WasmApp } from './instance'
 import { isWorkerMessage, type ServeMessage, type StartMessage } from './protocol'
 
 export { DefaultEntryPoint, DefaultReadyTimeoutMs, DefaultWasmExec, type GoLike, type WasmApp } from './instance'
+// For a page that hands a worker a port it did not get from dial() — one it
+// relays for another tab, say: worker.postMessage(serve, [port]).
+export { type ServeMessage } from './protocol'
 
 // WasmWorker is the part of a Worker open() touches. Structural, so a test
 // double fits and so does a worker-like object from a runtime whose Worker is
@@ -72,7 +82,8 @@ export interface OpenOptions extends PortOptions {
   // page that does not want one. Or pass a Worker you made yourself, which is
   // then yours to terminate: only a worker open() made is one it ends. It has
   // to be a worker that runs ./worker (`import '@lesomnus/grpc-dgram/wasm/
-  // worker'`, or serveIn(self)) — one that answers nothing leaves open()
+  // worker'`), or answers the same messages (docs/worker-protocol.md) — one
+  // that answers nothing leaves open()
   // waiting with nothing to end the wait, since readyTimeoutMs is a clock the
   // realm running the instance keeps. For a worker that is not a wasm instance
   // at all — one already running, with a server of its own — the seam is
@@ -125,10 +136,20 @@ export interface OpenOptions extends PortOptions {
   go?: GoLike
 }
 
-// DialOptions is a Conn's options plus the two things that are this sock's
-// business: which of the instance's servers to reach, and how long to wait
-// for it to be there.
+// DialOptions is a Conn's options plus what is this sock's business: which
+// door to knock on, which of the instance's servers to reach, and how long to
+// wait for it to be there.
 export interface DialOptions extends ConnOptions {
+  // The door this connection is for: one the server registered beside its
+  // default one (jsport's Gateway.Door on the Go side). Omitted, or '', is the
+  // default door.
+  //
+  //   sock.dial({ door: 'dev' })
+  //
+  // Chosen here, once per connection, and never per call. A door the server
+  // does not have is refused: the calls on this connection fail with
+  // Unavailable as soon as the refusal arrives, with nothing served.
+  door?: string
   // The entry point to dial, for a program that publishes more than one
   // (jsport.WithEntryPoint on the Go side). Omitted — the usual case — this
   // is the name open() started on, the one readiness was measured by.
@@ -304,12 +325,12 @@ abstract class Sock implements WasmSock {
       const what = this.closed ? 'this sock is closed' : 'the wasm instance has exited'
       throw new Error(`wasm: ${what}${this.dead.cause instanceof Error ? `: ${this.dead.cause.message}` : ''}`)
     }
-    // Split rather than passed whole: entryPoint says which server this
-    // channel goes to and readyTimeoutMs how long to wait for it, both of
+    // Split rather than passed whole: door and entryPoint say which server
+    // this channel goes to and readyTimeoutMs how long to wait for it, all of
     // which are settled before a Conn exists and are no part of what a Conn
     // is configured with.
-    const { entryPoint, readyTimeoutMs, ...connOpts } = opts
-    const tx = this.connect(entryPoint, readyTimeoutMs)
+    const { door, entryPoint, readyTimeoutMs, ...connOpts } = opts
+    const tx = this.connect(entryPoint, readyTimeoutMs, door)
     this.txs.add(tx)
     return new Conn(tx, connOpts)
   }
@@ -329,8 +350,9 @@ abstract class Sock implements WasmSock {
 
   // connect opens one more connection to the instance, through the entry point
   // named — the one it was started on by default — waiting readyTimeoutMs for
-  // it, or the start's clock when there is none.
-  protected abstract connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined): PortTransport
+  // it, or the start's clock when there is none — and for the door named, the
+  // default one when there is none.
+  protected abstract connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined, door: string | undefined): PortTransport
   // stop ends the instance if this sock is what owns it.
   protected abstract stop(): void
 
@@ -442,19 +464,20 @@ class WorkerSock extends Sock {
   }
 
   // start posts the one message that runs the instance and resolves when the
-  // worker says it can serve. Every field is resolved here rather than
-  // defaulted again on the far side, so the two halves cannot disagree about
-  // what a default is across a version skew.
+  // worker says it can serve. readyTimeoutMs is always in it, since every
+  // worker owes it and the page keeps no clock of its own; the rest only when
+  // the caller gave it.
   start(app: WasmApp, opts: OpenOptions): Promise<void> {
     const start: StartMessage = {
       drpc: 'start',
       app,
-      wasmExec: String(opts.wasmExec ?? DefaultWasmExec),
-      entryPoint: opts.entryPoint ?? DefaultEntryPoint,
       readyTimeoutMs: opts.readyTimeoutMs ?? DefaultReadyTimeoutMs,
-      // Posted only when given — an `undefined` on the wire is not omitted,
-      // and absent is what a worker older than the fields sees anyway (see
-      // ./protocol for what that skew costs).
+      // Posted only when given — an `undefined` on the wire is not omitted.
+      // The first two mean something to a Go worker alone, which has the
+      // defaults itself; for the other two, absent is what a worker older than
+      // the fields sees anyway (see ./protocol for what that skew costs).
+      ...(opts.wasmExec === undefined ? {} : { wasmExec: String(opts.wasmExec) }),
+      ...(opts.entryPoint === undefined ? {} : { entryPoint: opts.entryPoint }),
       ...(opts.argv === undefined ? {} : { argv: opts.argv }),
       ...(opts.env === undefined ? {} : { env: opts.env }),
     }
@@ -462,12 +485,12 @@ class WorkerSock extends Sock {
     return this.readiness
   }
 
-  protected connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined): PortTransport {
+  protected connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined, door: string | undefined): PortTransport {
     // The port is transferred, never the worker itself: a MessagePort queues
     // what is posted into it until the far side binds it (see ./worker, rule
     // 1), and it is what makes a second, independent peer possible at all.
     //
-    // Both fields are omitted rather than filled in with what the start used:
+    // Every field is omitted rather than filled in with what the start used:
     // which name and which clock those are belongs to the realm holding the
     // instance, and a page repeating them on every serve could disagree with
     // the start about them across a version skew. It is also what lets a
@@ -475,6 +498,7 @@ class WorkerSock extends Sock {
     // which is what an absent one means.
     const serve: ServeMessage = {
       drpc: 'serve',
+      ...(door === undefined ? {} : { door }),
       ...(entryPoint === undefined ? {} : { entryPoint }),
       ...(readyTimeoutMs === undefined ? {} : { readyTimeoutMs }),
     }
@@ -547,13 +571,13 @@ class HereSock extends Sock {
     void inst.exited.then((cause) => this.bury(cause))
   }
 
-  protected connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined): PortTransport {
+  protected connect(entryPoint: string | undefined, readyTimeoutMs: number | undefined, door: string | undefined): PortTransport {
     // No transfer list: the instance runs in this realm, so handing it the
     // other end is a plain call — which is also what makes it the one place
     // that throws when the instance has already exited. An entry point it has
     // not published yet is the one part that cannot answer synchronously, and
     // channelTo ends this connection with the reason when it does.
-    return this.channelTo((port) => this.inst.serve(port, entryPoint, readyTimeoutMs))
+    return this.channelTo((port) => this.inst.serve(port, entryPoint, readyTimeoutMs, door))
   }
 
   protected stop(): void {

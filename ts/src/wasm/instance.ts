@@ -174,7 +174,22 @@ function withStartArgs(go: GoLike, argv: readonly string[] | undefined, env: Rea
 // The function the instance publishes: it takes one port and serves one peer
 // on it (PROTOCOL.md §6.4). jsport.Gateway.Serve binds the port before
 // returning, so a call opened on this very tick loses nothing.
-type ServeFn = (port: MessagePort) => void
+//
+// `doors` is how it says that it reads the second argument. A program built
+// against a jsport from before doors takes one argument and would serve a named
+// door on its default one without a word, so a named door goes only to a
+// function that carries the mark.
+type ServeFn = ((port: MessagePort, door?: string) => void) & { doors?: boolean }
+
+// handTo gives fn the port, for the door named. The default door is the plain
+// one-argument call it has always been. A door the program turns out not to
+// have is the program's to refuse: it says goodbye on the port itself.
+function handTo(fn: ServeFn, port: MessagePort, door: string | undefined): Promise<void> {
+  if (door === undefined || door === '') fn(port)
+  else if (fn.doors === true) fn(port, door)
+  else return Promise.reject(new Error(`wasm: no door ${JSON.stringify(door)}: the program was built against a jsport that has no doors`))
+  return Promise.resolve()
+}
 
 // Instance is one running Go program, seen from the realm that started it.
 export interface Instance {
@@ -202,7 +217,11 @@ export interface Instance {
   // runs out, when the instance dies first, or when the name turns out to
   // hold something that is not a function — and then the port is the
   // caller's to say goodbye on, since nothing here speaks the wire.
-  serve(port: MessagePort, entryPoint?: string, readyTimeoutMs?: number): Promise<void>
+  //
+  // `door` is the door of that entry point the port is for (./protocol). It
+  // rejects for a named one when the program knows no doors at all; a door a
+  // program merely does not have, it refuses itself, on the port.
+  serve(port: MessagePort, entryPoint?: string, readyTimeoutMs?: number, door?: string): Promise<void>
   // Resolves — never rejects — with the cause when the instance is gone. This
   // is the §4.5 evidence nothing else can produce, and it settles only after
   // the corpse has been defused (makeInert), so whoever holds the ports may
@@ -275,7 +294,7 @@ function live(name: string, go: GoLike, serve: ServeFn, run: Promise<void>, time
     // Deliberately not an `async` method: the one condition knowable here and
     // now — the instance is gone — is reported as a synchronous throw, the
     // way it always was, and only the wait for a name becomes a promise.
-    serve(port: MessagePort, entryPoint?: string, readyTimeoutMs?: number): Promise<void> {
+    serve(port: MessagePort, entryPoint?: string, readyTimeoutMs?: number, door?: string): Promise<void> {
       if (dead !== undefined) {
         throw new Error(`wasm: the instance behind globalThis.${name} has exited${dead.cause instanceof Error ? `: ${dead.cause.message}` : ''}`)
       }
@@ -283,8 +302,7 @@ function live(name: string, go: GoLike, serve: ServeFn, run: Promise<void>, time
       // off globalThis on its way out (see claimEntryPoint's 'restore'), so
       // what was published is only still reachable through this closure.
       if (entryPoint === undefined || entryPoint === name) {
-        serve(port) // one port is one peer (§6.4)
-        return Promise.resolve()
+        return handTo(serve, port, door) // one port is one peer (§6.4)
       }
       return entryPointNamed(entryPoint, readyTimeoutMs ?? timeoutMs, exited).then((fn) => {
         // Checked again on this side of the wait: the instance may have died
@@ -293,7 +311,7 @@ function live(name: string, go: GoLike, serve: ServeFn, run: Promise<void>, time
         if (dead !== undefined) {
           throw new Error(`wasm: the instance behind globalThis.${name} exited while waiting for globalThis.${entryPoint}`)
         }
-        fn(port)
+        return handTo(fn, port, door)
       })
     },
   }
